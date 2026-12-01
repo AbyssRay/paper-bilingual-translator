@@ -215,16 +215,7 @@ def is_full_width(nx0: float, nx1: float) -> bool:
     return crosses_center or width > 0.55
 
 
-def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """
-    Sort blocks on a page in reading order:
-    Full-width blocks (title, abstract, wide tables/figures) act as vertical
-    band separators. Within each band, left-column blocks come top-to-bottom,
-    followed by right-column blocks top-to-bottom.
-    """
-    if not blocks:
-        return []
-
+def _is_two_column_page(blocks: List[Dict[str, Any]]) -> bool:
     left_candidates = [
         b
         for b in blocks
@@ -244,12 +235,28 @@ def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         for l in left_candidates
         for r in right_candidates
     )
-    is_two_col = (len(left_candidates) >= 2 and len(right_candidates) >= 2) or (
+    return (len(left_candidates) >= 2 and len(right_candidates) >= 2) or (
         len(left_candidates) >= 1 and len(right_candidates) >= 1 and has_vertical_overlap
     )
 
+
+def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Sort blocks on a page in reading order:
+    Full-width blocks (title, abstract, wide tables/figures) act as vertical
+    band separators. Within each band, left-column blocks come top-to-bottom,
+    followed by right-column blocks top-to-bottom.
+    """
+    if not blocks:
+        return []
+
+    is_two_col = _is_two_column_page(blocks)
+
     if not is_two_col:
-        return sorted(blocks, key=lambda b: (round(b["bbox"][1], 3), b["bbox"][0]))
+        ordered = sorted(blocks, key=lambda b: (round(b["bbox"][1], 3), b["bbox"][0]))
+        for blk in ordered:
+            blk["_side"] = "single"
+        return ordered
 
     # Sort vertically first, then partition by full-width blocks
     blocks_by_y = sorted(blocks, key=lambda b: (b["bbox"][1], b["bbox"][0]))
@@ -269,16 +276,204 @@ def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         nx0, _, nx1, _ = blk["bbox"]
         if blk.get("force_full_width") or is_full_width(nx0, nx1):
             flush_band()
+            blk["_side"] = "full"
             ordered.append(blk)
         else:
             center_x = (nx0 + nx1) / 2.0
             if center_x < 0.5:
+                blk["_side"] = "left"
                 band_left.append(blk)
             else:
+                blk["_side"] = "right"
                 band_right.append(blk)
 
     flush_band()
     return ordered
+
+
+def get_line_style(line: Dict[str, Any]) -> Dict[str, Any]:
+    """Compute dominant font size (char-weighted) and bold status for a PyMuPDF dict line."""
+    size_counts: Dict[float, int] = {}
+    bold_chars = 0
+    total_chars = 0
+    text_parts: List[str] = []
+
+    for span in line.get("spans", []):
+        stext = span.get("text", "")
+        text_parts.append(stext)
+        stripped = stext.strip()
+        if not stripped:
+            continue
+        n = len(stripped)
+        sz = round(float(span.get("size", 0.0)), 1)
+        size_counts[sz] = size_counts.get(sz, 0) + n
+        total_chars += n
+        flags = int(span.get("flags", 0))
+        font_name = str(span.get("font", "")).lower()
+        if (flags & 16) or ("bold" in font_name) or ("black" in font_name):
+            bold_chars += n
+
+    dom_size = max(size_counts.items(), key=lambda kv: kv[1])[0] if size_counts else 0.0
+    is_bold = total_chars > 0 and (bold_chars / total_chars) >= 0.65
+    raw_text = "".join(text_parts)
+    return {
+        "raw_text": raw_text,
+        "font_size": dom_size,
+        "is_bold": is_bold,
+    }
+
+
+def join_line_texts(prev_text: str, curr_text: str) -> str:
+    """Join consecutive lines of the same paragraph, rejoining end-of-line hyphenation."""
+    if prev_text.endswith("\u00ad"):
+        return prev_text[:-1] + curr_text
+    if re.search(r"[A-Za-z]-$", prev_text) and re.match(r"^[a-z]", curr_text):
+        return prev_text[:-1] + curr_text
+    return f"{prev_text} {curr_text}".strip()
+
+
+def estimate_typical_line_gap(lines: List[Dict[str, Any]]) -> float:
+    """Estimate modal/median intra-paragraph vertical gap from body-like consecutive lines."""
+    gaps: List[float] = []
+    for i in range(1, len(lines)):
+        prev = lines[i - 1]
+        curr = lines[i]
+        if prev.get("is_table") or curr.get("is_table"):
+            continue
+        if abs(prev["font_size"] - curr["font_size"]) > 0.6:
+            continue
+        if abs(prev["bbox"][0] - curr["bbox"][0]) > 0.03:
+            continue
+        line_h = max(1e-4, prev["bbox"][3] - prev["bbox"][1])
+        gap = curr["bbox"][1] - prev["bbox"][3]
+        if 0.0 <= gap <= 0.65 * line_h:
+            gaps.append(gap)
+    if not gaps:
+        return 0.003
+    gaps.sort()
+    return gaps[len(gaps) // 2]
+
+
+_HEADING_RE = re.compile(
+    r"^(?:Abstract|Highlights|Introduction|Conclusions?|Declarations?|Acknowledgments?|"
+    r"Data\s+availability(?:\s+statement)?|References|Figures?|Tables?)\b",
+    re.IGNORECASE,
+)
+_NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z]")
+_CAPTION_RE = re.compile(r"^(?:Table|Tab\.|Figure|Fig\.)\s+\d+\b", re.IGNORECASE)
+_LIST_ITEM_RE = re.compile(r"^(?:[•●▪■◦\-–*]|\d{1,3}\.)\s+")
+
+
+def _column_side(blk: Dict[str, Any]) -> str:
+    if "_side" in blk:
+        return blk["_side"]
+    nx0, _, nx1, _ = blk["bbox"]
+    if blk.get("force_full_width") or is_full_width(nx0, nx1):
+        return "full"
+    return "left" if ((nx0 + nx1) / 2.0) < 0.5 else "right"
+
+
+def should_merge_lines(
+    prev: Dict[str, Any],
+    curr: Dict[str, Any],
+    gap_threshold: float,
+) -> bool:
+    """Decide whether `curr` line belongs to the same paragraph as `prev` block."""
+    if prev.get("is_table") or curr.get("is_table"):
+        return False
+
+    if prev["_side"] != curr["_side"]:
+        return False
+
+    c_bbox = curr["bbox"]
+
+    # Vertical gap check (allow tiny negative overlap from subscripts/superscripts)
+    gap = c_bbox[1] - prev["_last_ny1"]
+    if gap < -0.006 or gap > gap_threshold:
+        return False
+
+    # Font size or bold transition indicates heading / caption / footnote boundary
+    if abs(curr["font_size"] - prev["_last_font_size"]) > 0.8:
+        return False
+    if curr["is_bold"] != prev["_last_is_bold"]:
+        return False
+
+    c_text = curr["text"]
+    p_last_text = prev["_last_text"]
+
+    # Never merge into or out of explicit headings or captions
+    if _HEADING_RE.match(c_text) and len(c_text) < 80:
+        return False
+    if _HEADING_RE.match(prev["text"]) and len(prev["text"]) < 80:
+        return False
+    if _NUMBERED_HEADING_RE.match(c_text) and len(c_text) < 90 and (
+        curr["is_bold"] or curr["font_size"] >= prev["_last_font_size"]
+    ):
+        # Distinguish numbered references (contain year / comma / short author list) from section headings
+        if not re.search(r"\b(?:19|20)\d{2}\b", c_text) and p_last_text.endswith((".", "?", "!", ")", ":")):
+            return False
+    if _CAPTION_RE.match(c_text) and p_last_text.endswith((".", "?", "!", ")")):
+        return False
+
+    # Bullet / numbered list / hanging-indent reference item boundary
+    if _LIST_ITEM_RE.match(c_text):
+        # Indented bullet or hanging-indent reference item
+        if abs(c_bbox[0] - prev["_first_nx0"]) > 0.012 or re.match(r"^\d{1,3}\.\s+", c_text):
+            return False
+
+    # First-line paragraph indentation after sentence-ending punctuation
+    if (c_bbox[0] - prev["_first_nx0"]) > 0.012 and p_last_text.endswith((".", "?", "!", ":", ")")):
+        return False
+
+    return True
+
+
+def merge_ordered_lines(
+    ordered_items: List[Dict[str, Any]],
+    typical_gap: float,
+) -> List[Dict[str, Any]]:
+    """Merge consecutive lines into coherent paragraph blocks while preserving reading order."""
+    merged: List[Dict[str, Any]] = []
+
+    for item in ordered_items:
+        item_side = _column_side(item)
+        if item.get("is_table"):
+            merged.append(item)
+            continue
+
+        line_h = max(0.008, item["bbox"][3] - item["bbox"][1])
+        gap_threshold = max(typical_gap * 1.45, 0.42 * line_h)
+
+        if merged and should_merge_lines(merged[-1], {**item, "_side": item_side}, gap_threshold):
+            prev = merged[-1]
+            prev["text"] = join_line_texts(prev["text"], item["text"])
+            prev["bbox"] = [
+                round(min(prev["bbox"][0], item["bbox"][0]), 4),
+                round(min(prev["bbox"][1], item["bbox"][1]), 4),
+                round(max(prev["bbox"][2], item["bbox"][2]), 4),
+                round(max(prev["bbox"][3], item["bbox"][3]), 4),
+            ]
+            prev["_last_ny1"] = item["bbox"][3]
+            prev["_last_text"] = item["text"]
+            prev["_last_font_size"] = item["font_size"]
+            prev["_last_is_bold"] = item["is_bold"]
+        else:
+            merged.append(
+                {
+                    "page": item["page"],
+                    "bbox": list(item["bbox"]),
+                    "text": item["text"],
+                    "force_full_width": item.get("force_full_width", False),
+                    "_side": item_side,
+                    "_first_nx0": item["bbox"][0],
+                    "_last_ny1": item["bbox"][3],
+                    "_last_text": item["text"],
+                    "_last_font_size": item["font_size"],
+                    "_last_is_bold": item["is_bold"],
+                }
+            )
+
+    return merged
 
 
 def extract_pdf_blocks(
@@ -293,6 +488,10 @@ def extract_pdf_blocks(
     all_blocks: List[Dict[str, Any]] = []
 
     try:
+        # First pass: collect sorted lines & tables per page so we can estimate document line spacing
+        pages_ordered: List[tuple[int, List[Dict[str, Any]]]] = []
+        all_text_lines: List[Dict[str, Any]] = []
+
         for page_idx in range(len(doc)):
             page = doc[page_idx]
             page_num = page_idx + 1
@@ -306,49 +505,57 @@ def extract_pdf_blocks(
                 tb for tb in table_blocks if is_full_width(tb["bbox"][0], tb["bbox"][2])
             ]
 
-            raw_blocks = page.get_text("blocks")
-            page_blocks: List[Dict[str, Any]] = []
+            text_dict = page.get_text("dict")
+            page_lines: List[Dict[str, Any]] = []
 
-            for rb in raw_blocks:
-                # rb: (x0, y0, x1, y1, text, block_no, block_type)
-                x0, y0, x1, y1, raw_text, _, block_type = rb
-                if block_type != 0:  # 0 = text, 1 = image
+            for rb in text_dict.get("blocks", []):
+                if rb.get("type", 0) != 0:  # 0 = text, 1 = image
                     continue
+                for line in rb.get("lines", []):
+                    style = get_line_style(line)
+                    text = clean_block_text(style["raw_text"])
+                    if len(text) < min_chars:
+                        continue
 
-                text = clean_block_text(raw_text)
-                if len(text) < min_chars:
-                    continue
+                    x0, y0, x1, y1 = line["bbox"]
+                    nx0 = round(max(0.0, min(1.0, x0 / w)), 4)
+                    ny0 = round(max(0.0, min(1.0, y0 / h)), 4)
+                    nx1 = round(max(0.0, min(1.0, x1 / w)), 4)
+                    ny1 = round(max(0.0, min(1.0, y1 / h)), 4)
+                    bbox = [nx0, ny0, nx1, ny1]
 
-                nx0 = round(max(0.0, min(1.0, x0 / w)), 4)
-                ny0 = round(max(0.0, min(1.0, y0 / h)), 4)
-                nx1 = round(max(0.0, min(1.0, x1 / w)), 4)
-                ny1 = round(max(0.0, min(1.0, y1 / h)), 4)
-                bbox = [nx0, ny0, nx1, ny1]
+                    if is_header_or_footer(text, ny0, ny1, header_margin, footer_margin):
+                        continue
 
-                if is_header_or_footer(text, ny0, ny1, header_margin, footer_margin):
-                    continue
+                    # Skip text lines already absorbed into a detected table
+                    if any(bbox_overlap_ratio(bbox, tb["bbox"]) >= 0.4 for tb in table_blocks):
+                        continue
 
-                # Skip text blocks already absorbed into a detected table
-                if any(bbox_overlap_ratio(bbox, tb["bbox"]) >= 0.4 for tb in table_blocks):
-                    continue
+                    # Keep a "Table N" caption attached as full-width right above a full-width table
+                    force_full_width = False
+                    if full_width_tables and re.match(r"^(?:Table|Tab\.)\s+\d+", text, flags=re.IGNORECASE):
+                        if any(0.0 <= (tb["bbox"][1] - ny1) <= 0.045 for tb in full_width_tables):
+                            force_full_width = True
 
-                # Keep a "Table N" caption attached as full-width right above a full-width table
-                force_full_width = False
-                if full_width_tables and re.match(r"^(?:Table|Tab\.)\s+\d+", text, flags=re.IGNORECASE):
-                    if any(0.0 <= (tb["bbox"][1] - ny1) <= 0.045 for tb in full_width_tables):
-                        force_full_width = True
-
-                page_blocks.append(
-                    {
+                    line_item = {
                         "page": page_num,
                         "bbox": bbox,
                         "text": text,
+                        "font_size": style["font_size"],
+                        "is_bold": style["is_bold"],
                         "force_full_width": force_full_width,
                     }
-                )
+                    page_lines.append(line_item)
 
-            ordered_blocks = sort_two_column_blocks(page_blocks + table_blocks)
-            for idx, blk in enumerate(ordered_blocks, start=1):
+            ordered_items = sort_two_column_blocks(page_lines + table_blocks)
+            pages_ordered.append((page_num, ordered_items))
+            all_text_lines.extend(ordered_items)
+
+        typical_gap = estimate_typical_line_gap(all_text_lines)
+
+        for page_num, ordered_items in pages_ordered:
+            merged_blocks = merge_ordered_lines(ordered_items, typical_gap)
+            for idx, blk in enumerate(merged_blocks, start=1):
                 blk_id = f"p{page_num}_b{idx}"
                 all_blocks.append(
                     {
