@@ -1,0 +1,284 @@
+<style>
+  #cloudLoaderBackdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.72);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 9999;
+    padding: 20px;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  #cloudLoaderBackdrop.open { display: flex; }
+  .cloud-card {
+    width: min(560px, 100%);
+    background: #ffffff;
+    border-radius: 16px;
+    box-shadow: 0 24px 56px rgba(15, 23, 42, 0.28);
+    overflow: hidden;
+    border: 1px solid #e2e8f0;
+    color: #0f172a;
+  }
+  .cloud-head {
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+    color: #f8fafc;
+    padding: 18px 22px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .cloud-head h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  .cloud-head p { margin: 4px 0 0; font-size: 12.5px; color: #cbd5e1; }
+  .cloud-body { padding: 20px 22px; font-size: 13.5px; line-height: 1.6; }
+  .cloud-field { margin-bottom: 14px; }
+  .cloud-field label { display: block; font-weight: 600; font-size: 12.5px; margin-bottom: 5px; color: #334155; }
+  .cloud-field input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 9px 11px;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .cloud-status {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #f1f5f9;
+    color: #334155;
+    font-size: 12.5px;
+    margin-bottom: 14px;
+  }
+  .cloud-status.err { background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; }
+  .cloud-status.ok { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+  .cloud-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
+  .cloud-btn {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    padding: 9px 14px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .cloud-btn.primary {
+    background: #1d4ed8;
+    border-color: #1d4ed8;
+    color: #ffffff;
+  }
+  .cloud-btn.primary:hover { background: #1e40af; }
+  .cloud-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .cloud-guide {
+    margin-top: 12px;
+    padding: 10px 12px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    font-size: 12px;
+    color: #475569;
+  }
+  .cloud-guide ol { margin: 6px 0 0; padding-left: 18px; }
+  .cloud-guide li { margin-bottom: 4px; }
+</style>
+<div id="cloudLoaderBackdrop" role="dialog" aria-modal="true" aria-labelledby="cloudModalTitle">
+  <div class="cloud-card">
+    <div class="cloud-head">
+      <div>
+        <h2 id="cloudModalTitle">🌐 雲端雙欄對照載入器 · Google Drive</h2>
+        <p id="cloudPaperTitle">正在準備從 Google Drive 載入原版 PDF 與繁中譯文...</p>
+      </div>
+      <button type="button" id="cloudCloseBtn" class="cloud-btn" style="padding:4px 10px;">✕</button>
+    </div>
+    <div class="cloud-body">
+      <div id="cloudStatusBox" class="cloud-status">請設定 Google OAuth Client ID 並登入 Google 帳號以讀取私人雲端硬碟檔案（僅使用唯讀權限）。</div>
+      <div class="cloud-field">
+        <label for="cloudClientIdInput">Google OAuth 2.0 Client ID（自動記憶於此瀏覽器 localStorage）</label>
+        <input id="cloudClientIdInput" type="text" placeholder="1234567890-xxxxxxxx.apps.googleusercontent.com" />
+      </div>
+      <div class="cloud-actions">
+        <button type="button" id="cloudSkipBtn" class="cloud-btn">改用手動拖曳本機檔案</button>
+        <button type="button" id="cloudAuthLoadBtn" class="cloud-btn primary">🔐 登入 Google Drive 並載入</button>
+      </div>
+      <details class="cloud-guide">
+        <summary style="cursor:pointer;font-weight:600;color:#1e3a8a;">首次設定說明：如何取得免費 Google OAuth Client ID？</summary>
+        <ol>
+          <li>前往 Google Cloud Console → 啟用 <strong>Google Drive API</strong>。</li>
+          <li>建立憑證 → <strong>OAuth 用戶端 ID</strong> → 應用程式類型選「<strong>網頁應用程式</strong>」。</li>
+          <li>「已授權的 JavaScript 來源」填入 <code id="cloudOriginHint">https://abyssray.github.io</code>，儲存後複製 Client ID 貼於上方即可。</li>
+        </ol>
+      </details>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  const params = new URLSearchParams(window.location.search);
+  const pdfId = (params.get("pdf_id") || "").trim();
+  const mdId = (params.get("md_id") || "").trim();
+  const paperTitle = (params.get("title") || "").trim();
+
+  if (!pdfId && !mdId) return;
+
+  const backdrop = document.getElementById("cloudLoaderBackdrop");
+  const titleEl = document.getElementById("cloudPaperTitle");
+  const statusEl = document.getElementById("cloudStatusBox");
+  const clientInput = document.getElementById("cloudClientIdInput");
+  const authBtn = document.getElementById("cloudAuthLoadBtn");
+  const skipBtn = document.getElementById("cloudSkipBtn");
+  const closeBtn = document.getElementById("cloudCloseBtn");
+  const originHint = document.getElementById("cloudOriginHint");
+
+  if (originHint && window.location.origin && window.location.origin !== "null") {
+    originHint.textContent = window.location.origin;
+  }
+  if (paperTitle) {
+    titleEl.textContent = paperTitle;
+    document.title = paperTitle + " — Cloud BilingualReader";
+  }
+
+  const STORAGE_KEY = "autolit_gdrive_client_id";
+  // Keep OAuth access token strictly in-memory inside this IIFE closure (never persisted to Web Storage).
+  let inMemoryAccessToken = "";
+  let inMemoryTokenExp = 0;
+  try {
+    sessionStorage.removeItem("autolit_gdrive_access_token");
+    sessionStorage.removeItem("autolit_gdrive_token_exp");
+  } catch (e) {}
+
+  const savedClientId = localStorage.getItem(STORAGE_KEY) || "";
+  if (savedClientId) {
+    clientInput.value = savedClientId;
+  }
+
+  function clearInMemoryToken() {
+    inMemoryAccessToken = "";
+    inMemoryTokenExp = 0;
+  }
+
+  function setStatus(msg, cls) {
+    statusEl.textContent = msg;
+    statusEl.className = "cloud-status" + (cls ? (" " + cls) : "");
+  }
+
+  function closeModal() {
+    backdrop.classList.remove("open");
+  }
+  skipBtn.addEventListener("click", closeModal);
+  closeBtn.addEventListener("click", closeModal);
+
+  async function fetchDriveFile(fileId, token, asBinary) {
+    const resp = await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) + "?alt=media&supportsAllDrives=true", {
+      headers: { Authorization: "Bearer " + token }
+    });
+    if (resp.status === 401) {
+      clearInMemoryToken();
+      throw new Error("授權已過期，請重新點擊登入按鈕。");
+    }
+    if (!resp.ok) {
+      let detail = "";
+      try {
+        const errData = await resp.json();
+        detail = (errData && errData.error && errData.error.message) ? ("：" + errData.error.message) : "";
+      } catch (e) {}
+      if (resp.status === 403) {
+        clearInMemoryToken();
+      }
+      throw new Error("Google Drive 讀取失敗 (HTTP " + resp.status + ")" + detail);
+    }
+    return asBinary ? await resp.arrayBuffer() : await resp.text();
+  }
+
+  async function loadBothWithToken(token) {
+    authBtn.disabled = true;
+    try {
+      setStatus("⏳ 正在從 Google Drive 下載原版 PDF 與繁中譯文...", "");
+      const hooks = window.__cloudReaderHooks;
+      if (!hooks) throw new Error("閱讀器尚未初始化完成。");
+
+      const tasks = [];
+      if (mdId) {
+        tasks.push(
+          fetchDriveFile(mdId, token, false).then(function (mdText) {
+            hooks.loadMarkdownText(mdText, (paperTitle ? paperTitle.slice(0, 40) : mdId) + ".md");
+          })
+        );
+      }
+      if (pdfId) {
+        tasks.push(
+          fetchDriveFile(pdfId, token, true).then(function (buf) {
+            return hooks.loadPdfBytes(new Uint8Array(buf), (paperTitle ? paperTitle.slice(0, 40) : pdfId) + ".pdf");
+          })
+        );
+      }
+      await Promise.all(tasks);
+      setStatus("✅ 載入完成！", "ok");
+      setTimeout(closeModal, 350);
+    } catch (err) {
+      setStatus("❌ " + (err.message || String(err)), "err");
+    } finally {
+      authBtn.disabled = false;
+    }
+  }
+
+  function loadGsiScript() {
+    return new Promise(function (resolve, reject) {
+      if (window.google && window.google.accounts && window.google.accounts.oauth2) {
+        resolve();
+        return;
+      }
+      const s = document.createElement("script");
+      s.src = "https://accounts.google.com/gsi/client";
+      s.async = true;
+      s.defer = true;
+      s.onload = resolve;
+      s.onerror = function () { reject(new Error("無法載入 Google Identity Services，請確認網路連線。")); };
+      document.head.appendChild(s);
+    });
+  }
+
+  async function startAuthAndLoad() {
+    const cid = clientInput.value.trim();
+    if (!cid) {
+      setStatus("⚠️ 請先輸入有效的 Google OAuth 2.0 Client ID。", "err");
+      return;
+    }
+    if (inMemoryAccessToken && inMemoryTokenExp > Date.now() + 30000) {
+      loadBothWithToken(inMemoryAccessToken);
+      return;
+    }
+    localStorage.setItem(STORAGE_KEY, cid);
+    authBtn.disabled = true;
+    try {
+      setStatus("⏳ 正在連接 Google 授權服務...", "");
+      await loadGsiScript();
+      const tokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: cid,
+        scope: "https://www.googleapis.com/auth/drive.readonly",
+        callback: function (resp) {
+          if (resp.error) {
+            setStatus("❌ Google 授權失敗：" + resp.error, "err");
+            authBtn.disabled = false;
+            return;
+          }
+          inMemoryAccessToken = resp.access_token || "";
+          inMemoryTokenExp = Date.now() + ((Number(resp.expires_in) || 3500) * 1000);
+          loadBothWithToken(inMemoryAccessToken);
+        }
+      });
+      tokenClient.requestAccessToken({ prompt: "consent" });
+    } catch (err) {
+      setStatus("❌ " + (err.message || String(err)), "err");
+      authBtn.disabled = false;
+    }
+  }
+
+  authBtn.addEventListener("click", startAuthAndLoad);
+
+  backdrop.classList.add("open");
+})();
+</script>
