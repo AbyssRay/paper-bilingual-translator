@@ -1597,13 +1597,16 @@ function i(e,t){return n(e,t)||a(e,t)||r()}function a(e,n){if(e){if(typeof e==`s
         mdStatus.textContent = fileName;
         mdStatus.classList.add("loaded");
 
+        // Strip optional canonical YAML frontmatter (doi/paper_id/source_pdf) before rendering
+        const cleanedMd = String(mdText || "").replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
+
         const syncRegex = /<!--\s*sync:\s*(\{.*?\})\s*-->/g;
         let lastIndex = 0;
         let match;
         const segments = [];
 
-        while ((match = syncRegex.exec(mdText)) !== null) {
-          const beforeText = mdText.slice(lastIndex, match.index).trim();
+        while ((match = syncRegex.exec(cleanedMd)) !== null) {
+          const beforeText = cleanedMd.slice(lastIndex, match.index).trim();
           if (segments.length === 0 && beforeText) {
             segments.push({ meta: null, text: beforeText });
           } else if (segments.length > 0) {
@@ -1620,7 +1623,7 @@ function i(e,t){return n(e,t)||a(e,t)||r()}function a(e,n){if(e){if(typeof e==`s
           lastIndex = syncRegex.lastIndex;
         }
 
-        const trailing = mdText.slice(lastIndex).trim();
+        const trailing = cleanedMd.slice(lastIndex).trim();
         if (segments.length === 0 && trailing) {
           segments.push({ meta: null, text: trailing });
         } else if (segments.length > 0) {

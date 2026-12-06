@@ -72,3 +72,20 @@ def test_build_cloud_reader_html_is_hardened_and_self_contained() -> None:
     assert "inMemoryAccessToken" in compiled
     assert "sessionStorage.setItem" not in compiled
     assert "urlClientId" not in compiled
+
+
+def test_detect_pdf_doi_and_frontmatter(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "catalyst_study.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((50, 70), "Journal of Catalysis | https://doi.org/10.1016/j.jcat.2025.115999", fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
+
+    doi = extract_blocks.detect_pdf_doi(pdf_path)
+    assert doi == "10.1016/j.jcat.2025.115999"
+    fm = extract_blocks.build_frontmatter(source_pdf=pdf_path.name, doi=doi)
+    assert 'source_pdf: "catalyst_study.pdf"' in fm
+    assert 'doi: "10.1016/j.jcat.2025.115999"' in fm
+    assert 'paper_id: "doi:10.1016/j.jcat.2025.115999"' in fm
+

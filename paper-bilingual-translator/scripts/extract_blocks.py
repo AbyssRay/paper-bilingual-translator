@@ -586,6 +586,49 @@ def format_as_markdown(blocks: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Z0-9]+)\b", re.IGNORECASE)
+
+
+def detect_pdf_doi(pdf_path: Path) -> str:
+    """Best-effort DOI detection from PDF metadata or first 2 pages."""
+    try:
+        with fitz.open(str(pdf_path)) as doc:
+            meta_blob = " ".join(str(v or "") for v in (doc.metadata or {}).values())
+            m = _DOI_RE.search(meta_blob)
+            if m:
+                return m.group(1).rstrip(".,;)")
+            for idx in range(min(2, len(doc))):
+                m = _DOI_RE.search(doc[idx].get_text("text") or "")
+                if m:
+                    return m.group(1).rstrip(".,;)")
+    except Exception:
+        pass
+    return ""
+
+
+def build_frontmatter(
+    *,
+    source_pdf: str = "",
+    doi: str = "",
+    paper_id: str = "",
+) -> str:
+    """Build a minimal YAML frontmatter header for canonical paper binding."""
+    clean_doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", (doi or "").strip(), flags=re.IGNORECASE).rstrip(".,;)")
+    resolved_id = (paper_id or "").strip() or (f"doi:{clean_doi.lower()}" if clean_doi else "")
+    entries: List[str] = []
+    if source_pdf:
+        safe_pdf = source_pdf.replace("\\", "\\\\").replace('"', '\\"')
+        entries.append(f'source_pdf: "{safe_pdf}"')
+    if clean_doi:
+        entries.append(f'doi: "{clean_doi}"')
+    if resolved_id:
+        safe_id = resolved_id.replace("\\", "\\\\").replace('"', '\\"')
+        entries.append(f'paper_id: "{safe_id}"')
+    if not entries:
+        return ""
+    return "---\n" + "\n".join(entries) + "\n---\n\n"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Extract two-column PDF text and table blocks with normalized sync coordinates."
@@ -627,6 +670,21 @@ def main() -> int:
         action="store_true",
         help="Disable automatic table detection and Markdown table merging",
     )
+    parser.add_argument(
+        "--doi",
+        default="",
+        help="Optional explicit DOI to embed in YAML frontmatter (auto-detected from PDF if omitted)",
+    )
+    parser.add_argument(
+        "--paper-id",
+        default="",
+        help="Optional canonical paper_id (e.g. doi:10.xxxx/...) to embed in YAML frontmatter",
+    )
+    parser.add_argument(
+        "--no-frontmatter",
+        action="store_true",
+        help="Disable emitting canonical YAML frontmatter at top of Markdown output",
+    )
 
     args = parser.parse_args()
     if not args.pdf_path.exists():
@@ -644,7 +702,17 @@ def main() -> int:
     if args.format == "json":
         output_text = json.dumps(blocks, ensure_ascii=False, indent=2) + "\n"
     else:
-        output_text = format_as_markdown(blocks)
+        body_md = format_as_markdown(blocks)
+        if args.no_frontmatter:
+            output_text = body_md
+        else:
+            detected_doi = (args.doi or "").strip() or detect_pdf_doi(args.pdf_path)
+            fm = build_frontmatter(
+                source_pdf=args.pdf_path.name,
+                doi=detected_doi,
+                paper_id=args.paper_id,
+            )
+            output_text = fm + body_md
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
