@@ -69,9 +69,14 @@ def test_build_cloud_reader_html_is_hardened_and_self_contained() -> None:
     assert "DOMPurify 3.5.1" in compiled
     assert "DOMPurify.sanitize" in compiled
     assert "window.__cloudReaderHooks" in compiled
+    assert "<!--GAS_BOOT_PARAMS-->" in compiled
+    assert "gasGetPdfMeta" in compiled
+    assert "gasGetPdfChunk" in compiled
+    assert "gasGetMarkdown" in compiled
     assert "inMemoryAccessToken" in compiled
     assert "sessionStorage.setItem" not in compiled
     assert "urlClientId" not in compiled
+    assert "abyssray.github.io" not in compiled
 
 
 def test_detect_pdf_doi_and_frontmatter(tmp_path: Path) -> None:

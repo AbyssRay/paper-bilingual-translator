@@ -51,9 +51,26 @@
     color: #334155;
     font-size: 12.5px;
     margin-bottom: 14px;
+    word-break: break-word;
   }
   .cloud-status.err { background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; }
   .cloud-status.ok { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+  .cloud-progress-wrap {
+    display: none;
+    height: 8px;
+    width: 100%;
+    background: #e2e8f0;
+    border-radius: 999px;
+    overflow: hidden;
+    margin: -6px 0 14px;
+  }
+  .cloud-progress-wrap.active { display: block; }
+  .cloud-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #2563eb 0%, #3b82f6 100%);
+    transition: width 0.2s ease;
+  }
   .cloud-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
   .cloud-btn {
     border: 1px solid #cbd5e1;
@@ -95,7 +112,10 @@
     </div>
     <div class="cloud-body">
       <div id="cloudStatusBox" class="cloud-status">請設定 Google OAuth Client ID 並登入 Google 帳號以讀取私人雲端硬碟檔案（僅使用唯讀權限）。</div>
-      <div class="cloud-field">
+      <div id="cloudProgressWrap" class="cloud-progress-wrap" aria-hidden="true">
+        <div id="cloudProgressFill" class="cloud-progress-fill"></div>
+      </div>
+      <div id="cloudClientIdField" class="cloud-field">
         <label for="cloudClientIdInput">Google OAuth 2.0 Client ID（自動記憶於此瀏覽器 localStorage）</label>
         <input id="cloudClientIdInput" type="text" placeholder="1234567890-xxxxxxxx.apps.googleusercontent.com" />
       </div>
@@ -103,182 +123,404 @@
         <button type="button" id="cloudSkipBtn" class="cloud-btn">改用手動拖曳本機檔案</button>
         <button type="button" id="cloudAuthLoadBtn" class="cloud-btn primary">🔐 登入 Google Drive 並載入</button>
       </div>
-      <details class="cloud-guide">
-        <summary style="cursor:pointer;font-weight:600;color:#1e3a8a;">首次設定說明：如何取得免費 Google OAuth Client ID？</summary>
+      <details id="cloudOauthGuide" class="cloud-guide">
+        <summary style="cursor:pointer;font-weight:600;color:#1e3a8a;">首次設定說明：如何取得免費 Google OAuth Client ID？（僅非 GAS 獨立部署需要）</summary>
         <ol>
-          <li>前往 Google Cloud Console → 啟用 <strong>Google Drive API</strong>。</li>
-          <li>建立憑證 → <strong>OAuth 用戶端 ID</strong> → 應用程式類型選「<strong>網頁應用程式</strong>」。</li>
-          <li>「已授權的 JavaScript 來源」填入 <code id="cloudOriginHint">https://abyssray.github.io</code>，儲存後複製 Client ID 貼於上方即可。</li>
+          <li>建議優先使用 <strong>Google Apps Script 網頁應用程式</strong>（免 Client ID、免外部 OAuth 設定、可穿透封鎖 <code>*.github.io</code> 之企業防火牆）。</li>
+          <li>若自行託管於其他 HTTPS 網站：前往 Google Cloud Console 啟用 <strong>Google Drive API</strong>，建立「網頁應用程式」OAuth 用戶端 ID。</li>
+          <li>「已授權的 JavaScript 來源」填入 <code id="cloudOriginHint">https://your-host.example</code>，儲存後複製 Client ID 貼於上方即可。</li>
         </ol>
       </details>
     </div>
   </div>
 </div>
+<!--GAS_BOOT_PARAMS-->
 <script>
 (function () {
   "use strict";
-  const params = new URLSearchParams(window.location.search);
-  const pdfId = (params.get("pdf_id") || "").trim();
-  const mdId = (params.get("md_id") || "").trim();
-  const paperTitle = (params.get("title") || "").trim();
 
-  if (!pdfId && !mdId) return;
+  const isGasEnv = Boolean(
+    typeof window.google !== "undefined" &&
+    window.google.script &&
+    window.google.script.run
+  );
 
-  const backdrop = document.getElementById("cloudLoaderBackdrop");
-  const titleEl = document.getElementById("cloudPaperTitle");
-  const statusEl = document.getElementById("cloudStatusBox");
-  const clientInput = document.getElementById("cloudClientIdInput");
-  const authBtn = document.getElementById("cloudAuthLoadBtn");
-  const skipBtn = document.getElementById("cloudSkipBtn");
-  const closeBtn = document.getElementById("cloudCloseBtn");
-  const originHint = document.getElementById("cloudOriginHint");
-
-  if (originHint && window.location.origin && window.location.origin !== "null") {
-    originHint.textContent = window.location.origin;
-  }
-  if (paperTitle) {
-    titleEl.textContent = paperTitle;
-    document.title = paperTitle + " — Cloud BilingualReader";
-  }
-
-  const STORAGE_KEY = "autolit_gdrive_client_id";
-  // Keep OAuth access token strictly in-memory inside this IIFE closure (never persisted to Web Storage).
-  let inMemoryAccessToken = "";
-  let inMemoryTokenExp = 0;
-  try {
-    sessionStorage.removeItem("autolit_gdrive_access_token");
-    sessionStorage.removeItem("autolit_gdrive_token_exp");
-  } catch (e) {}
-
-  const savedClientId = localStorage.getItem(STORAGE_KEY) || "";
-  if (savedClientId) {
-    clientInput.value = savedClientId;
-  }
-
-  function clearInMemoryToken() {
-    inMemoryAccessToken = "";
-    inMemoryTokenExp = 0;
-  }
-
-  function setStatus(msg, cls) {
-    statusEl.textContent = msg;
-    statusEl.className = "cloud-status" + (cls ? (" " + cls) : "");
-  }
-
-  function closeModal() {
-    backdrop.classList.remove("open");
-  }
-  skipBtn.addEventListener("click", closeModal);
-  closeBtn.addEventListener("click", closeModal);
-
-  async function fetchDriveFile(fileId, token, asBinary) {
-    const resp = await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) + "?alt=media&supportsAllDrives=true", {
-      headers: { Authorization: "Bearer " + token }
-    });
-    if (resp.status === 401) {
-      clearInMemoryToken();
-      throw new Error("授權已過期，請重新點擊登入按鈕。");
-    }
-    if (!resp.ok) {
-      let detail = "";
-      try {
-        const errData = await resp.json();
-        detail = (errData && errData.error && errData.error.message) ? ("：" + errData.error.message) : "";
-      } catch (e) {}
-      if (resp.status === 403) {
-        clearInMemoryToken();
-      }
-      throw new Error("Google Drive 讀取失敗 (HTTP " + resp.status + ")" + detail);
-    }
-    return asBinary ? await resp.arrayBuffer() : await resp.text();
-  }
-
-  async function loadBothWithToken(token) {
-    authBtn.disabled = true;
+  function readInjectedGasParams() {
+    const el = document.getElementById("gas-boot-params");
+    if (!el) return null;
     try {
-      setStatus("⏳ 正在從 Google Drive 下載原版 PDF 與繁中譯文...", "");
-      const hooks = window.__cloudReaderHooks;
-      if (!hooks) throw new Error("閱讀器尚未初始化完成。");
-
-      const tasks = [];
-      if (mdId) {
-        tasks.push(
-          fetchDriveFile(mdId, token, false).then(function (mdText) {
-            hooks.loadMarkdownText(mdText, (paperTitle ? paperTitle.slice(0, 40) : mdId) + ".md");
-          })
-        );
-      }
-      if (pdfId) {
-        tasks.push(
-          fetchDriveFile(pdfId, token, true).then(function (buf) {
-            return hooks.loadPdfBytes(new Uint8Array(buf), (paperTitle ? paperTitle.slice(0, 40) : pdfId) + ".pdf");
-          })
-        );
-      }
-      await Promise.all(tasks);
-      setStatus("✅ 載入完成！", "ok");
-      setTimeout(closeModal, 350);
-    } catch (err) {
-      setStatus("❌ " + (err.message || String(err)), "err");
-    } finally {
-      authBtn.disabled = false;
+      const parsed = JSON.parse(el.textContent || "{}");
+      return {
+        pdfId: String(parsed.pdfId || parsed.pdf_id || "").trim(),
+        mdId: String(parsed.mdId || parsed.md_id || "").trim(),
+        title: String(parsed.title || "").trim(),
+        mode: String(parsed.mode || "").trim()
+      };
+    } catch (e) {
+      return null;
     }
   }
 
-  function loadGsiScript() {
-    return new Promise(function (resolve, reject) {
-      if (window.google && window.google.accounts && window.google.accounts.oauth2) {
-        resolve();
-        return;
-      }
-      const s = document.createElement("script");
-      s.src = "https://accounts.google.com/gsi/client";
-      s.async = true;
-      s.defer = true;
-      s.onload = resolve;
-      s.onerror = function () { reject(new Error("無法載入 Google Identity Services，請確認網路連線。")); };
-      document.head.appendChild(s);
-    });
+  function readQueryParams() {
+    const params = new URLSearchParams(window.location.search);
+    return {
+      pdfId: (params.get("pdf_id") || "").trim(),
+      mdId: (params.get("md_id") || "").trim(),
+      title: (params.get("title") || "").trim(),
+      mode: ""
+    };
   }
 
-  async function startAuthAndLoad() {
-    const cid = clientInput.value.trim();
-    if (!cid) {
-      setStatus("⚠️ 請先輸入有效的 Google OAuth 2.0 Client ID。", "err");
-      return;
+  function resolveBootParams() {
+    const injected = readInjectedGasParams();
+    if (injected && (injected.pdfId || injected.mdId)) {
+      return Promise.resolve(injected);
     }
-    if (inMemoryAccessToken && inMemoryTokenExp > Date.now() + 30000) {
-      loadBothWithToken(inMemoryAccessToken);
-      return;
+    const query = readQueryParams();
+    if (query.pdfId || query.mdId) {
+      return Promise.resolve(query);
     }
-    localStorage.setItem(STORAGE_KEY, cid);
-    authBtn.disabled = true;
-    try {
-      setStatus("⏳ 正在連接 Google 授權服務...", "");
-      await loadGsiScript();
-      const tokenClient = google.accounts.oauth2.initTokenClient({
-        client_id: cid,
-        scope: "https://www.googleapis.com/auth/drive.readonly",
-        callback: function (resp) {
-          if (resp.error) {
-            setStatus("❌ Google 授權失敗：" + resp.error, "err");
-            authBtn.disabled = false;
-            return;
-          }
-          inMemoryAccessToken = resp.access_token || "";
-          inMemoryTokenExp = Date.now() + ((Number(resp.expires_in) || 3500) * 1000);
-          loadBothWithToken(inMemoryAccessToken);
+    if (isGasEnv && window.google.script.url && typeof window.google.script.url.getLocation === "function") {
+      return new Promise(function (resolve) {
+        try {
+          window.google.script.url.getLocation(function (loc) {
+            const p = (loc && loc.parameter) ? loc.parameter : {};
+            resolve({
+              pdfId: String(p.pdf_id || "").trim(),
+              mdId: String(p.md_id || "").trim(),
+              title: String(p.title || "").trim(),
+              mode: "gas"
+            });
+          });
+        } catch (e) {
+          resolve({ pdfId: "", mdId: "", title: "", mode: "gas" });
         }
       });
-      tokenClient.requestAccessToken({ prompt: "consent" });
-    } catch (err) {
-      setStatus("❌ " + (err.message || String(err)), "err");
-      authBtn.disabled = false;
     }
+    return Promise.resolve({ pdfId: "", mdId: "", title: "", mode: isGasEnv ? "gas" : "" });
   }
 
-  authBtn.addEventListener("click", startAuthAndLoad);
+  function base64ToUint8Array(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
 
-  backdrop.classList.add("open");
+  function callGas(fnName) {
+    const args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (!isGasEnv) {
+        reject(new Error("目前環境不支援 Google Apps Script 呼叫。"));
+        return;
+      }
+      const runner = window.google.script.run
+        .withSuccessHandler(resolve)
+        .withFailureHandler(function (err) {
+          reject(new Error((err && err.message) ? err.message : String(err || "Apps Script 呼叫失敗")));
+        });
+      if (typeof runner[fnName] !== "function") {
+        reject(new Error("Apps Script 後端缺少函式：" + fnName));
+        return;
+      }
+      runner[fnName].apply(runner, args);
+    });
+  }
+
+  resolveBootParams().then(function (boot) {
+    const pdfId = boot.pdfId;
+    const mdId = boot.mdId;
+    const paperTitle = boot.title;
+
+    if (!pdfId && !mdId) return;
+
+    const backdrop = document.getElementById("cloudLoaderBackdrop");
+    const modalTitleEl = document.getElementById("cloudModalTitle");
+    const titleEl = document.getElementById("cloudPaperTitle");
+    const statusEl = document.getElementById("cloudStatusBox");
+    const progressWrap = document.getElementById("cloudProgressWrap");
+    const progressFill = document.getElementById("cloudProgressFill");
+    const clientField = document.getElementById("cloudClientIdField");
+    const clientInput = document.getElementById("cloudClientIdInput");
+    const authBtn = document.getElementById("cloudAuthLoadBtn");
+    const skipBtn = document.getElementById("cloudSkipBtn");
+    const closeBtn = document.getElementById("cloudCloseBtn");
+    const oauthGuide = document.getElementById("cloudOauthGuide");
+    const originHint = document.getElementById("cloudOriginHint");
+
+    if (originHint && window.location.origin && window.location.origin !== "null") {
+      originHint.textContent = window.location.origin;
+    }
+    if (paperTitle) {
+      titleEl.textContent = paperTitle;
+      document.title = paperTitle + " — Cloud BilingualReader";
+    }
+
+    function setStatus(msg, cls) {
+      statusEl.textContent = msg;
+      statusEl.className = "cloud-status" + (cls ? (" " + cls) : "");
+    }
+
+    function setProgress(pct) {
+      if (!progressWrap || !progressFill) return;
+      if (pct === null || pct === undefined || pct < 0) {
+        progressWrap.classList.remove("active");
+        progressFill.style.width = "0%";
+        return;
+      }
+      progressWrap.classList.add("active");
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      progressFill.style.width = clamped + "%";
+    }
+
+    function closeModal() {
+      backdrop.classList.remove("open");
+    }
+    skipBtn.addEventListener("click", closeModal);
+    closeBtn.addEventListener("click", closeModal);
+
+    // =========================================================================
+    // Mode A: Google Apps Script Web App (Zero-OAuth, Zero-github.io)
+    // =========================================================================
+    if (isGasEnv) {
+      if (modalTitleEl) {
+        modalTitleEl.textContent = "🚀 雲端雙欄對照載入器 · Google Apps Script";
+      }
+      if (clientField) clientField.style.display = "none";
+      if (oauthGuide) oauthGuide.style.display = "none";
+      authBtn.textContent = "🔄 重新載入";
+
+      async function loadPdfViaGas(fileId, hooks) {
+        setStatus("⏳ 正在查詢 Google Drive PDF 資訊...", "");
+        const meta = await callGas("gasGetPdfMeta", fileId);
+        const totalChunks = Math.max(1, Number(meta.totalChunks) || 1);
+        const chunkSize = Number(meta.chunkSize) || (4 * 1024 * 1024);
+        const sizeBytes = Number(meta.sizeBytes) || 0;
+        const sizeMb = (sizeBytes / (1024 * 1024)).toFixed(1);
+        const displayName = meta.name || ((paperTitle ? paperTitle.slice(0, 40) : fileId) + ".pdf");
+
+        if (totalChunks === 1) {
+          setStatus("⏳ 正在透過 Apps Script 下載 PDF（" + sizeMb + " MB）...", "");
+          setProgress(35);
+          const res = await callGas("gasGetPdfChunk", fileId, 0, Math.max(chunkSize, sizeBytes || chunkSize));
+          setProgress(85);
+          const bytes = base64ToUint8Array(res.base64 || "");
+          await hooks.loadPdfBytes(bytes, displayName);
+          return;
+        }
+
+        // Chunked parallel transfer (concurrency = 3) for large PDFs
+        const chunks = new Array(totalChunks);
+        let completed = 0;
+        let nextIdx = 0;
+        const concurrency = Math.min(3, totalChunks);
+
+        async function worker() {
+          while (nextIdx < totalChunks) {
+            const idx = nextIdx++;
+            const res = await callGas("gasGetPdfChunk", fileId, idx, chunkSize);
+            chunks[idx] = base64ToUint8Array(res.base64 || "");
+            completed += 1;
+            const pct = 15 + (completed / totalChunks) * 75;
+            setProgress(pct);
+            setStatus(
+              "⏳ 正在透過 Apps Script 分段載入 PDF：" +
+              completed + " / " + totalChunks + " 區塊（共 " + sizeMb + " MB）...",
+              ""
+            );
+          }
+        }
+
+        const workers = [];
+        for (let w = 0; w < concurrency; w++) {
+          workers.push(worker());
+        }
+        await Promise.all(workers);
+
+        let totalLen = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          totalLen += chunks[i].byteLength;
+        }
+        const merged = new Uint8Array(totalLen);
+        let offset = 0;
+        for (let i = 0; i < chunks.length; i++) {
+          merged.set(chunks[i], offset);
+          offset += chunks[i].byteLength;
+        }
+        await hooks.loadPdfBytes(merged, displayName);
+      }
+
+      async function loadBothViaGas() {
+        authBtn.disabled = true;
+        setProgress(8);
+        try {
+          setStatus("⏳ 正在透過 Google Apps Script 讀取私人 Google Drive 檔案...", "");
+          const hooks = window.__cloudReaderHooks;
+          if (!hooks) throw new Error("閱讀器尚未初始化完成。");
+
+          const tasks = [];
+          if (mdId) {
+            tasks.push(
+              callGas("gasGetMarkdown", mdId).then(function (res) {
+                const mdName = (res && res.name) ? res.name : ((paperTitle ? paperTitle.slice(0, 40) : mdId) + ".md");
+                hooks.loadMarkdownText((res && res.text) ? res.text : "", mdName);
+              })
+            );
+          }
+          if (pdfId) {
+            tasks.push(loadPdfViaGas(pdfId, hooks));
+          }
+          await Promise.all(tasks);
+          setProgress(100);
+          setStatus("✅ 載入完成！", "ok");
+          setTimeout(closeModal, 300);
+        } catch (err) {
+          setProgress(-1);
+          setStatus("❌ " + (err.message || String(err)), "err");
+        } finally {
+          authBtn.disabled = false;
+        }
+      }
+
+      authBtn.addEventListener("click", loadBothViaGas);
+      backdrop.classList.add("open");
+      loadBothViaGas();
+      return;
+    }
+
+    // =========================================================================
+    // Mode B: Standalone HTTPS Fallback (Google Identity Services OAuth2)
+    // =========================================================================
+    const STORAGE_KEY = "autolit_gdrive_client_id";
+    // Keep OAuth access token strictly in-memory inside this IIFE closure (never persisted to Web Storage).
+    let inMemoryAccessToken = "";
+    let inMemoryTokenExp = 0;
+    try {
+      sessionStorage.removeItem("autolit_gdrive_access_token");
+      sessionStorage.removeItem("autolit_gdrive_token_exp");
+    } catch (e) {}
+
+    const savedClientId = localStorage.getItem(STORAGE_KEY) || "";
+    if (savedClientId) {
+      clientInput.value = savedClientId;
+    }
+
+    function clearInMemoryToken() {
+      inMemoryAccessToken = "";
+      inMemoryTokenExp = 0;
+    }
+
+    async function fetchDriveFile(fileId, token, asBinary) {
+      const resp = await fetch("https://www.googleapis.com/drive/v3/files/" + encodeURIComponent(fileId) + "?alt=media&supportsAllDrives=true", {
+        headers: { Authorization: "Bearer " + token }
+      });
+      if (resp.status === 401) {
+        clearInMemoryToken();
+        throw new Error("授權已過期，請重新點擊登入按鈕。");
+      }
+      if (!resp.ok) {
+        let detail = "";
+        try {
+          const errData = await resp.json();
+          detail = (errData && errData.error && errData.error.message) ? ("：" + errData.error.message) : "";
+        } catch (e) {}
+        if (resp.status === 403) {
+          clearInMemoryToken();
+        }
+        throw new Error("Google Drive 讀取失敗 (HTTP " + resp.status + ")" + detail);
+      }
+      return asBinary ? await resp.arrayBuffer() : await resp.text();
+    }
+
+    async function loadBothWithToken(token) {
+      authBtn.disabled = true;
+      try {
+        setStatus("⏳ 正在從 Google Drive 下載原版 PDF 與繁中譯文...", "");
+        const hooks = window.__cloudReaderHooks;
+        if (!hooks) throw new Error("閱讀器尚未初始化完成。");
+
+        const tasks = [];
+        if (mdId) {
+          tasks.push(
+            fetchDriveFile(mdId, token, false).then(function (mdText) {
+              hooks.loadMarkdownText(mdText, (paperTitle ? paperTitle.slice(0, 40) : mdId) + ".md");
+            })
+          );
+        }
+        if (pdfId) {
+          tasks.push(
+            fetchDriveFile(pdfId, token, true).then(function (buf) {
+              return hooks.loadPdfBytes(new Uint8Array(buf), (paperTitle ? paperTitle.slice(0, 40) : pdfId) + ".pdf");
+            })
+          );
+        }
+        await Promise.all(tasks);
+        setStatus("✅ 載入完成！", "ok");
+        setTimeout(closeModal, 350);
+      } catch (err) {
+        setStatus("❌ " + (err.message || String(err)), "err");
+      } finally {
+        authBtn.disabled = false;
+      }
+    }
+
+    function loadGsiScript() {
+      return new Promise(function (resolve, reject) {
+        if (window.google && window.google.accounts && window.google.accounts.oauth2) {
+          resolve();
+          return;
+        }
+        const s = document.createElement("script");
+        s.src = "https://accounts.google.com/gsi/client";
+        s.async = true;
+        s.defer = true;
+        s.onload = resolve;
+        s.onerror = function () { reject(new Error("無法載入 Google Identity Services，請確認網路連線。")); };
+        document.head.appendChild(s);
+      });
+    }
+
+    async function startAuthAndLoad() {
+      const cid = clientInput.value.trim();
+      if (!cid) {
+        setStatus("⚠️ 請先輸入有效的 Google OAuth 2.0 Client ID。", "err");
+        return;
+      }
+      if (inMemoryAccessToken && inMemoryTokenExp > Date.now() + 30000) {
+        loadBothWithToken(inMemoryAccessToken);
+        return;
+      }
+      localStorage.setItem(STORAGE_KEY, cid);
+      authBtn.disabled = true;
+      try {
+        setStatus("⏳ 正在連接 Google 授權服務...", "");
+        await loadGsiScript();
+        const tokenClient = google.accounts.oauth2.initTokenClient({
+          client_id: cid,
+          scope: "https://www.googleapis.com/auth/drive.readonly",
+          callback: function (resp) {
+            if (resp.error) {
+              setStatus("❌ Google 授權失敗：" + resp.error, "err");
+              authBtn.disabled = false;
+              return;
+            }
+            inMemoryAccessToken = resp.access_token || "";
+            inMemoryTokenExp = Date.now() + ((Number(resp.expires_in) || 3500) * 1000);
+            loadBothWithToken(inMemoryAccessToken);
+          }
+        });
+        tokenClient.requestAccessToken({ prompt: "consent" });
+      } catch (err) {
+        setStatus("❌ " + (err.message || String(err)), "err");
+        authBtn.disabled = false;
+      }
+    }
+
+    authBtn.addEventListener("click", startAuthAndLoad);
+    backdrop.classList.add("open");
+  });
 })();
 </script>
