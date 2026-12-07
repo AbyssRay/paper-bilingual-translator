@@ -62,13 +62,27 @@ def test_extract_blocks_two_column_and_table(tmp_path: Path) -> None:
 
 
 def test_build_cloud_reader_html_is_hardened_and_self_contained() -> None:
+    import base64
+    import re
+
     base_html = (REPO_ROOT / "BilingualReader.html").read_text(encoding="utf-8")
     overlay_html = (REPO_ROOT / "templates" / "cloud_overlay.html").read_text(encoding="utf-8")
     compiled = build_readers.build_cloud_reader_html(base_html, overlay_html)
 
-    assert "DOMPurify 3.5.1" in compiled
-    assert "DOMPurify.sanitize" in compiled
-    assert "window.__cloudReaderHooks" in compiled
+    # Every executable <script> tag must have zero ES6 backticks (GAS HtmlService compatibility)
+    for m in re.finditer(r"<script(?:\s[^>]*)?>([\s\S]*?)</script>", compiled, re.IGNORECASE):
+        assert "`" not in m.group(1), "Executable <script> contains backtick (breaks GAS HtmlService)"
+
+    # Decode armored URL-safe Base64 bundles and verify hardened runtime contents
+    decoded_bundles: list[str] = []
+    for m in re.finditer(r'<div hidden data-gas-script-b64="[^"]+">([A-Za-z0-9_\-=]+)</div>', compiled):
+        decoded_bundles.append(base64.urlsafe_b64decode(m.group(1).encode("ascii")).decode("utf-8"))
+    joined = "\n".join(decoded_bundles)
+
+    assert "DOMPurify 3.5.1" in joined
+    assert "DOMPurify.sanitize" in joined
+    assert "window.__cloudReaderHooks" in joined
+    assert 'id="gas-pdf-worker-b64"' in compiled
     assert "<!--GAS_BOOT_PARAMS-->" in compiled
     assert "gasGetPdfMeta" in compiled
     assert "gasGetPdfChunk" in compiled

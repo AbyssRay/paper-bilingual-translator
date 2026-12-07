@@ -5,6 +5,17 @@ Uses `BilingualReader.html` as the canonical source of truth and injects
 `templates/cloud_overlay.html` + `window.__cloudReaderHooks` to generate
 `cloud_reader.html` with zero manual copy-paste drift.
 
+Google Apps Script (`HtmlService`) Compatibility:
+  GAS `HtmlService` runs a legacy server-side JS comment stripper over inline
+  `<script>` tags that does not understand ES6 template literals (backticks).
+  Minified vendor libraries (`pdf.js`, `DOMPurify`, `KaTeX`, `marked`) contain
+  URLs like `` `http://${t}` `` or `` `http://www.w3.org/...` `` inside backticks,
+  which GAS truncates into `SyntaxError: Unexpected end of input`.
+  To guarantee 100% immunity in GAS `HtmlService`, this compiler armors every
+  `<script>` block from `BilingualReader.html` as URL-safe Base64 inside hidden
+  `<div>` containers (containing only `[A-Za-z0-9-_=]`) and executes them in
+  order via a tiny pure-ES5 bootstrapper (zero backticks, zero comments).
+
 Usage:
   python3 scripts/build_readers.py --cloud-out ../cloud-bilingual-reader/cloud_reader.html
   python3 scripts/build_readers.py --cloud-out ../cloud-bilingual-reader/cloud_reader.html --check
@@ -13,6 +24,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import re
 import sys
 from pathlib import Path
 
@@ -33,6 +46,90 @@ HOOK_SNIPPET = """      async function loadPdfBytes(typedArray, fileName) {
 
 """
 BODY_CLOSE_ANCHOR = "\n</body>"
+INLINE_SCRIPT_RE = re.compile(r"<script>([\s\S]*?)</script>")
+PDF_WORKER_RE = re.compile(r'const\s+PDF_WORKER_B64\s*=\s*"([A-Za-z0-9+/=\s]+)";')
+
+GAS_BOOTSTRAP_SCRIPT = """<script>
+(function () {
+  "use strict";
+  var curScript = document.currentScript;
+  var curNonce = (curScript && curScript.nonce) ? curScript.nonce : "";
+  var nodes = document.querySelectorAll("div[data-gas-script-b64]");
+  var decoder = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+  var activeName = "";
+  function onBootError(ev) {
+    if (!window.__cloudReaderBootError) {
+      var msg = (ev && ev.message) ? ev.message : "Unknown script error";
+      window.__cloudReaderBootError = (activeName ? (activeName + ": ") : "") + msg;
+    }
+  }
+  window.addEventListener("error", onBootError);
+  try {
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      activeName = node.getAttribute("data-gas-script-b64") || ("bundle-" + i);
+      var raw = (node.textContent || "").replace(/\\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+      var bin = atob(raw);
+      var bytes = new Uint8Array(bin.length);
+      for (var j = 0; j < bin.length; j++) {
+        bytes[j] = bin.charCodeAt(j);
+      }
+      var code = decoder ? decoder.decode(bytes) : decodeURIComponent(escape(bin));
+      var el = document.createElement("script");
+      if (curNonce) {
+        el.setAttribute("nonce", curNonce);
+      }
+      el.textContent = code;
+      document.head.appendChild(el);
+      node.textContent = "";
+    }
+  } catch (err) {
+    window.__cloudReaderBootError = (activeName ? (activeName + ": ") : "") + (err && err.message ? err.message : String(err));
+  } finally {
+    window.removeEventListener("error", onBootError);
+  }
+})();
+</script>"""
+
+
+def _armor_inline_scripts_for_gas(html: str) -> str:
+    """Encode inline <script> blocks from BilingualReader.html as URL-safe Base64 hidden divs."""
+    matches = list(INLINE_SCRIPT_RE.finditer(html))
+    if not matches:
+        raise ValueError("No inline <script> blocks found in BilingualReader.html")
+
+    parts: list[str] = []
+    last_end = 0
+    labels = ["katex", "marked", "pdfjs", "dompurify", "reader-app"]
+
+    for idx, m in enumerate(matches):
+        parts.append(html[last_end : m.start()])
+        script_body = m.group(1)
+        label = labels[idx] if idx < len(labels) else f"bundle-{idx}"
+
+        worker_div = ""
+        wm = PDF_WORKER_RE.search(script_body)
+        if wm:
+            raw_worker_b64 = re.sub(r"\s+", "", wm.group(1))
+            urlsafe_worker_b64 = raw_worker_b64.replace("+", "-").replace("/", "_")
+            worker_div = (
+                f'<div hidden id="gas-pdf-worker-b64">{urlsafe_worker_b64}</div>\n  '
+            )
+            script_body = (
+                script_body[: wm.start()]
+                + 'const PDF_WORKER_B64 = ((document.getElementById("gas-pdf-worker-b64") || {}).textContent || "").replace(/\\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");'
+                + script_body[wm.end() :]
+            )
+
+        encoded = base64.urlsafe_b64encode(script_body.encode("utf-8")).decode("ascii")
+        parts.append(
+            f'{worker_div}<div hidden data-gas-script-b64="{label}">{encoded}</div>'
+        )
+        last_end = m.end()
+
+    parts.append("\n  " + GAS_BOOTSTRAP_SCRIPT)
+    parts.append(html[last_end:])
+    return "".join(parts)
 
 
 def build_cloud_reader_html(base_html: str, overlay_html: str) -> str:
@@ -45,6 +142,8 @@ def build_cloud_reader_html(base_html: str, overlay_html: str) -> str:
     out = base_html
     if "window.__cloudReaderHooks" not in out:
         out = out.replace(HOOK_ANCHOR, HOOK_SNIPPET + HOOK_ANCHOR, 1)
+
+    out = _armor_inline_scripts_for_gas(out)
 
     idx = out.rindex(BODY_CLOSE_ANCHOR)
     out = out[:idx] + "\n\n" + overlay_html.rstrip("\n") + out[idx:]

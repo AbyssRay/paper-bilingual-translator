@@ -359,7 +359,10 @@
         try {
           setStatus("⏳ 正在透過 Google Apps Script 讀取私人 Google Drive 檔案...", "");
           const hooks = window.__cloudReaderHooks;
-          if (!hooks) throw new Error("閱讀器尚未初始化完成。");
+          if (!hooks) {
+            const detail = window.__cloudReaderBootError ? ("（" + window.__cloudReaderBootError + "）") : "";
+            throw new Error("閱讀器尚未初始化完成" + detail + "。");
+          }
 
           const tasks = [];
           if (mdId) {
