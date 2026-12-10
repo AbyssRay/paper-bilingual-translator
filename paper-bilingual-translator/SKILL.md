@@ -76,6 +76,7 @@ Review the entire translated Markdown before writing the final output:
 
 1. **LaTeX Formula Locking**:
    - Ensure all mathematical and chemical formulas are wrapped in valid LaTeX (`$...$` for inline, `$$...$$` for display), e.g. `$\text{CO}_2$`, `$\Delta H$`, `$\eta = 92.4\%$`.
+   - **KaTeX Strict Rule (Zero Red-Text Errors)**: NEVER place a superscript (`^`) or subscript (`_`) directly after a spacing command (`\,`, `\;`, `\:`, `\!`, `\quad`, `\qquad`), because KaTeX rejects spacing commands as the base of `^`/`_` (e.g., `$150\,^\circ\text{C}$` throws `Can't use function '\,' as base of superscript` and renders in red). Always insert an empty group `{}` before `^`/`_` or omit the thin space: write `$150\,{}^\circ\text{C}$` or `$150^\circ\text{C}$`.
    - Verify that NO formula syntax, subscripts, superscripts, units, or numerical values were altered or corrupted during translation.
 2. **Citation Locking**:
    - Preserve all literature citation numbers and formats exactly as in the source, e.g., `[12, 13]`, `(Smith et al., 2024)`.
