@@ -166,13 +166,32 @@ def is_passthrough_block(text: str) -> bool:
     return False
 
 
+def _escape_percent_in_math(match: re.Match[str]) -> str:
+    """Escape bare `%` inside $...$ / $$...$$ so KaTeX doesn't treat it as a comment."""
+    return re.sub(r"(?<!\\)%", r"\\%", match.group(0))
+
+
 def sanitize_katex(text: str) -> str:
     """
-    Enforce KaTeX strict-mode rules:
-      - Never allow spacing command (\\, \\; \\: \\! \\quad) immediately before ^ or _.
-        Convert e.g. `150\\,^\\circ` -> `150\\,{}^\\circ`.
+    Enforce KaTeX strict-mode rules and repair common local-LLM LaTeX glitches:
+      1. Recover accidental control chars (\t, \x08, \x0c, \r) before LaTeX commands
+         (e.g. `\x09ext{CO}_2` -> `\\text{CO}_2`).
+      2. Never allow spacing commands (\\, \\; \\: \\! \\quad) immediately before ^ or _.
+         Convert e.g. `150\\,^\\circ` -> `150\\,{}^\\circ`.
+      3. Escape bare `%` inside math spans (`$...$` / `$$...$$`).
     """
-    return re.sub(r"(\\(?:[,;:!]|quad|qquad))\s*([\^_])", r"\1{}\2", text)
+    out = text
+    # 1. Recover control-char-corrupted LaTeX commands
+    out = re.sub(r"\t(?=(?:ext|imes|heta|au|o\b|extbf|extit|extrm|extsf|exttt)\b)", r"\\t", out)
+    out = re.sub(r"\x08(?=(?:eta|ar|f|m|ig|inom|oldsymbol)\b)", r"\\b", out)
+    out = re.sub(r"\x0c(?=(?:rac|orall)\b)", r"\\f", out)
+    out = re.sub(r"\r(?=(?:ho|ight|ightarrow|ightleftharpoons|m\b))", r"\\r", out)
+    # 2. KaTeX spacing-command before ^ or _
+    out = re.sub(r"(\\(?:[,;:!]|quad|qquad))\s*([\^_])", r"\1{}\2", out)
+    # 3. Escape unescaped % inside $$...$$ and $...$
+    out = re.sub(r"\$\$[\s\S]+?\$\$", _escape_percent_in_math, out)
+    out = re.sub(r"(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)", _escape_percent_in_math, out)
+    return out
 
 
 def enforce_taiwan_terms(text: str) -> str:
@@ -376,11 +395,32 @@ def _build_pass2_system_prompt(glossary: str) -> str:
         f"{glossary}\n"
         "4. 首次出現的關鍵專有名詞請標註原文，格式如「布朗斯特酸位點（Brønsted acid sites, BAS）」；後續統一使用繁體中文或縮寫。\n"
         "5. 標題使用 Markdown 語法（主標題 `#`，大節 `##`，小節 `###`）；圖表標題使用 `**圖 1：**` / `**表 1：**`；若原文為 Markdown 表格請保留表格結構並翻譯表頭與文字。\n"
-        "6. 所有化學式、數學式與數值單位務必以合法 LaTeX 包裹（行內 `$...$`、獨立公式 `$$...$$`），例如 `$\\text{CO}_2$`、`$90^\\circ\\text{C}$`。\n"
-        "   【KaTeX 嚴格禁令】：絕對不可在 `\\,`、`\\;`、`\\:`、`\\!` 後直接接 `^` 或 `_`（例如禁止 `150\\,^\\circ\\text{C}`，必須寫成 `$150^\\circ\\text{C}$` 或 `$150\\,{}^\\circ\\text{C}$`）。\n"
+        "6. LaTeX 與化學式規範：\n"
+        "   - 只有真正含上下標、希臘字母或運算符號的化學式與數學式才用 `$...$` 包裹，例如 `$\\text{CO}_2$`、`$90^\\circ\\text{C}$`、`$36.7\\%$`、`$^{13}\\text{C}$ NMR`。\n"
+        "   - 一般英文縮寫、代號或純數字百分比（如 `HOOCMIMCl`、`MEA`、`FT-IR`、`36.7%`）直接用純文字即可，不要硬包成 `$\\text{...}$`。\n"
+        "   - 【KaTeX 嚴格禁令】：絕對不可在 `\\,`、`\\;`、`\\:`、`\\!` 後直接接 `^` 或 `_`（禁止 `150\\,^\\circ\\text{C}`，必須寫成 `$150^\\circ\\text{C}$` 或 `$150\\,{}^\\circ\\text{C}$`），且數學式內的 `%` 必須寫成 `\\%`。\n"
         "7. 完整保留所有文獻引用編號與格式（如 `[1–3]`、`[12, 13]`），不可更改任何數值、單位或作者姓名。\n"
         "8. 期刊頁眉、作者姓名、DOI 與機構名稱維持精簡準確（作者姓名保留英文）。\n"
     )
+
+
+_BLOCK_DELIM_RE = re.compile(
+    r"<<<BLOCK:([^>\s]+)>>>\s*\n([\s\S]*?)(?=\n?<<<(?:END|BLOCK:)[^>]*>>>|\Z)",
+    re.MULTILINE,
+)
+
+
+def parse_delimited_blocks(raw_text: str, expected_ids: Sequence[str]) -> Dict[str, str]:
+    """Parse `<<<BLOCK:id>>> ... <<<END>>>` sections without JSON backslash corruption."""
+    cleaned = strip_thinking_and_fences(raw_text)
+    expected_set = set(expected_ids)
+    results: Dict[str, str] = {}
+    for m in _BLOCK_DELIM_RE.finditer(cleaned):
+        bid = m.group(1).strip()
+        body = m.group(2).strip()
+        if bid in expected_set and body:
+            results[bid] = polish_translation(body)
+    return results
 
 
 def translate_batch_pass2(
@@ -389,39 +429,36 @@ def translate_batch_pass2(
     batch: Sequence[Dict[str, Any]],
 ) -> Dict[str, str]:
     """
-    Translate a batch of blocks in one JSON-mode Ollama call.
-    Falls back to per-block translation for any missing/malformed IDs.
+    Translate a batch of blocks using plain-text `<<<BLOCK:id>>>` delimiters
+    (avoiding JSON mode so LaTeX backslashes like `\\text` are never mangled).
+    Falls back to per-block translation for any missing IDs.
     """
-    input_map = {blk["id"]: blk["text"] for blk in batch}
+    expected_ids = [blk["id"] for blk in batch]
+    formatted_inputs = "\n\n".join(
+        f"<<<BLOCK:{blk['id']}>>>\n{blk['text']}\n<<<END>>>" for blk in batch
+    )
     user_prompt = (
-        "請將以下 JSON 物件中每個鍵值對應的英文學術段落精譯為台灣繁體中文 Markdown。\n"
+        "請將以下每個 `<<<BLOCK:id>>>` 到 `<<<END>>>` 之間的英文學術段落精譯為台灣繁體中文 Markdown。\n"
         "【輸出格式要求】：\n"
-        "- 僅輸出一個合法的 JSON 物件，鍵名必須與輸入完全相同，不可增減、合併或改名。\n"
-        "- 每個鍵對應的值為該段落的繁體中文翻譯字串。\n"
-        "- 不要輸出 `<!-- sync: ... -->` 標記（程式會自動補上）。\n\n"
-        f"{json.dumps(input_map, ensure_ascii=False, indent=2)}"
+        "- 必須嚴格沿用相同的 `<<<BLOCK:id>>>` 與 `<<<END>>>` 標記包裹每一段譯文，不可增減、合併或更改 id。\n"
+        "- 直接輸出純 Markdown 與標準 LaTeX（例如 `$\\text{CO}_2$`），不要輸出 JSON，也不要輸出 `<!-- sync: ... -->`。\n\n"
+        f"{formatted_inputs}"
     )
 
     results: Dict[str, str] = {}
     try:
-        raw = client.chat(system_prompt, user_prompt, json_mode=True)
-        cleaned = strip_thinking_and_fences(raw)
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            for bid in input_map:
-                val = parsed.get(bid)
-                if isinstance(val, str) and val.strip():
-                    results[bid] = polish_translation(val)
+        raw = client.chat(system_prompt, user_prompt, json_mode=False)
+        results = parse_delimited_blocks(raw, expected_ids)
     except Exception:  # noqa: BLE001
         pass
 
-    # Fallback: individually translate any blocks that failed in batch JSON mode
+    # Fallback: individually translate any blocks that failed in batch mode
     missing = [blk for blk in batch if blk["id"] not in results]
     for blk in missing:
         bid = blk["id"]
         single_prompt = (
             "請將以下單一英文學術段落精譯為台灣繁體中文 Markdown。\n"
-            "僅輸出翻譯後的 Markdown 內容，不要加任何說明文字、JSON 框或 `<!-- sync -->` 標記：\n\n"
+            "僅輸出翻譯後的 Markdown 內容，不要加任何說明文字、標記框或 `<!-- sync -->`：\n\n"
             f"{blk['text']}"
         )
         try:

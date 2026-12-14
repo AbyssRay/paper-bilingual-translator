@@ -115,6 +115,10 @@ def test_ollama_translate_postprocessing_helpers() -> None:
         REPO_ROOT / "scripts" / "ollama_translate.py",
     )
     assert ollama_mod.sanitize_katex(r"$150\,^\circ\text{C}$") == r"$150\,{}^\circ\text{C}$"
+    # Recover control-char-corrupted LaTeX (\t + ext -> \text, \f + rac -> \frac)
+    assert ollama_mod.sanitize_katex("$\text{CO}_2$ and $\frac{1}{2}$") == r"$\text{CO}_2$ and $\frac{1}{2}$"
+    # Escape bare % inside math spans
+    assert ollama_mod.sanitize_katex(r"提升 $36.7%$，保留文字 38.6%") == r"提升 $36.7\%$，保留文字 38.6%"
     assert (
         ollama_mod.enforce_taiwan_terms("該催化劑在工況下經表徵分析並以氮氣吹掃")
         == "該觸媒在操作條件下經特性分析並以氮氣吹驅"
@@ -128,7 +132,6 @@ def test_ollama_translate_postprocessing_helpers() -> None:
 
 
 def test_ollama_translate_pdf_end_to_end_mocked(tmp_path: Path) -> None:
-    import json
     import re
 
     ollama_mod = _load_module(
@@ -157,19 +160,18 @@ def test_ollama_translate_pdf_end_to_end_mocked(tmp_path: Path) -> None:
         model = "gemma4:12b"
 
         def chat(self, system_prompt: str, user_prompt: str, *, json_mode: bool = False, **kwargs) -> str:
-            if not json_mode:
+            assert not json_mode, "Pass 2 should use plain-text delimiters to avoid JSON backslash corruption"
+            if "<<<BLOCK:" not in user_prompt:
                 return "- catalyst → 觸媒\n- regeneration heat duty → 再生熱負荷"
-            # Extract JSON payload from prompt and translate each block
-            m = re.search(r"(\{[\s\S]*\})\s*$", user_prompt)
-            assert m
-            inp = json.loads(m.group(1))
-            out = {}
-            for k, v in inp.items():
-                if "Abstract" in v:
-                    out[k] = "摘要：此催化劑可在 $90\\,^\\circ\\text{C}$ 降低再生熱負荷。"
+            chunks = []
+            for m in re.finditer(r"<<<BLOCK:([^>\s]+)>>>\n([\s\S]*?)\n<<<END>>>", user_prompt):
+                bid, text = m.group(1), m.group(2)
+                if "Abstract" in text:
+                    tr = r"摘要：此催化劑可在 $90\,^\circ\text{C}$ 降低 $\text{CO}_2$ 再生熱負荷 $38.6%$。"
                 else:
-                    out[k] = f"# {v}（繁中精譯）"
-            return json.dumps(out, ensure_ascii=False)
+                    tr = f"# {text}（繁中精譯）"
+                chunks.append(f"<<<BLOCK:{bid}>>>\n{tr}\n<<<END>>>")
+            return "\n\n".join(chunks)
 
     out_md = ollama_mod.translate_pdf(
         pdf_path,
@@ -181,8 +183,8 @@ def test_ollama_translate_pdf_end_to_end_mocked(tmp_path: Path) -> None:
     assert out_md == tmp_path / "sample_paper.md"
     content = out_md.read_text(encoding="utf-8")
     assert 'source_pdf: "sample_paper.pdf"' in content
-    # Mainland term auto-corrected and KaTeX spacing-superscript fixed
-    assert "此觸媒可在 $90\\,{}^\\circ\\text{C}$ 降低再生熱負荷。" in content
+    # Mainland term auto-corrected, \text{CO}_2 intact, % escaped, and KaTeX spacing-superscript fixed
+    assert r"此觸媒可在 $90\,{}^\circ\text{C}$ 降低 $\text{CO}_2$ 再生熱負荷 $38.6\%$。" in content
     # References section preserved verbatim
     assert "### 參考文獻" in content
     assert "[1] Rochelle GT. Amine scrubbing for CO2 capture. Science 2009." in content
