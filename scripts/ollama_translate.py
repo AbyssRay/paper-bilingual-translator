@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""
+Local offline academic PDF -> Taiwan Traditional Chinese Markdown translator
+powered by Ollama (default: gemma4:12b; also supports qwen3:14b, etc.).
+
+Implements the project's three-stage precision translation pipeline:
+  Step 0: Extract two-column text/table blocks + normalized sync bboxes via extract_blocks.py
+  Pass 1: Global context & English-Traditional Chinese glossary extraction
+  Pass 2: Batched structured translation with 100% locked `<!-- sync: ... -->` markers
+          (auto-skips References section and supports checkpoint resume)
+  Pass 3: KaTeX strict-mode sanitizer & Taiwan academic/engineering terminology enforcement
+
+Zero external dependencies beyond `pymupdf` (uses Python standard library for Ollama HTTP API).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXTRACT_BLOCKS_PATH = (
+    REPO_ROOT / "paper-bilingual-translator" / "scripts" / "extract_blocks.py"
+)
+
+DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:12b")
+DEFAULT_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+DEFAULT_NUM_CTX = 8192
+DEFAULT_BATCH_SIZE = 6
+
+# Mandatory Taiwan academic & chemical-engineering terminology baseline
+TAIWAN_GLOSSARY_BASELINE = """\
+- naphtha → 輕油（禁止譯為「石腦油」）
+- breakthrough curve / breakthrough time → 貫穿曲線 / 貫穿時間（禁止譯為「穿透曲線」或「突破曲線」）
+- residence time → 停留時間（禁止譯為「駐留時間」）
+- purge → 吹驅（禁止譯為「吹掃」）
+- catalyst → 觸媒（禁止譯為「催化劑」）
+- process → 製程（禁止譯為「工藝」）
+- operating conditions → 操作條件（禁止譯為「工況」）
+- characterization → 特性分析（禁止譯為「表徵」）
+- support / carrier (catalysis) → 擔體（禁止譯為「載體」）
+- simulation → 模擬（禁止譯為「仿真」）
+- optimization → 最佳化（禁止譯為「優化」）
+- algorithm → 演算法（禁止譯為「算法」）
+- robustness → 強健性 / 穩健性（禁止譯為「魯棒性」）
+- laser → 雷射（禁止譯為「激光」）
+- information → 資訊（禁止譯為「信息」）
+- data → 資料（數值量測語境可用「數據」）
+- software / hardware → 軟體 / 硬體
+- interface → 介面
+- quality → 品質（物理質量除外）
+- default → 預設
+- module → 模組
+- vector / matrix → 向量 / 矩陣
+- network → 網路
+"""
+
+# Deterministic Pass-3 Mainland -> Taiwan technical term replacements
+TAIWAN_TERM_REPLACEMENTS: List[Tuple[str, str]] = [
+    ("催化劑", "觸媒"),
+    ("催化剂", "觸媒"),
+    ("石腦油", "輕油"),
+    ("石脑油", "輕油"),
+    ("穿透曲線", "貫穿曲線"),
+    ("穿透曲线", "貫穿曲線"),
+    ("突破曲線", "貫穿曲線"),
+    ("突破曲线", "貫穿曲線"),
+    ("駐留時間", "停留時間"),
+    ("驻留时间", "停留時間"),
+    ("吹掃", "吹驅"),
+    ("吹扫", "吹驅"),
+    ("表徵分析", "特性分析"),
+    ("表征分析", "特性分析"),
+    ("表徵", "特性分析"),
+    ("表征", "特性分析"),
+    ("工況", "操作條件"),
+    ("工况", "操作條件"),
+    ("魯棒性", "強健性"),
+    ("鲁棒性", "強健性"),
+    ("激光", "雷射"),
+    ("仿真", "模擬"),
+    ("算法", "演算法"),
+    ("軟件", "軟體"),
+    ("软件", "軟體"),
+    ("硬件", "硬體"),
+    ("視頻", "視訊"),
+    ("视频", "視訊"),
+    ("音頻", "音訊"),
+    ("音频", "音訊"),
+    ("默認", "預設"),
+    ("默认", "預設"),
+    ("模塊", "模組"),
+    ("模块", "模組"),
+    ("矢量", "向量"),
+    ("網絡", "網路"),
+    ("网络", "網路"),
+    ("信息", "資訊"),
+]
+
+_REF_HEADING_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+)?(?:references|bibliography|literature\s+cited)\s*$",
+    re.IGNORECASE,
+)
+_HEADING_HINT_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.?\s+[A-Z]|abstract\b|introduction\b|experimental\b|methods?\b|"
+    r"results?\b|discussion\b|conclusions?\b|acknowledg|appendix\b|nomenclature\b)",
+    re.IGNORECASE,
+)
+_THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>\s*", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^```(?:json|markdown|md)?\s*\n([\s\S]*?)\n```\s*$", re.IGNORECASE)
+
+
+def load_extract_blocks_module() -> Any:
+    """Dynamically load extract_blocks.py from the repository."""
+    if not EXTRACT_BLOCKS_PATH.exists():
+        raise FileNotFoundError(
+            f"找不到 extract_blocks.py：{EXTRACT_BLOCKS_PATH}"
+        )
+    spec = importlib.util.spec_from_file_location("extract_blocks", EXTRACT_BLOCKS_PATH)
+    if not spec or not spec.loader:
+        raise RuntimeError(f"無法載入模組：{EXTRACT_BLOCKS_PATH}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def strip_thinking_and_fences(text: str) -> str:
+    """Remove accidental <think>...</think> tags and outer markdown fences."""
+    cleaned = _THINK_TAG_RE.sub("", text).strip()
+    m = _CODE_FENCE_RE.match(cleaned)
+    if m:
+        cleaned = m.group(1).strip()
+    return cleaned
+
+
+def is_references_heading(text: str) -> bool:
+    """Return True if a block text is the References / Bibliography section heading."""
+    s = text.strip()
+    if len(s) > 60:
+        return False
+    return bool(_REF_HEADING_RE.match(s))
+
+
+def is_passthrough_block(text: str) -> bool:
+    """Return True for pure URLs, DOIs, or symbol-only strings that need no translation."""
+    s = text.strip()
+    if not s:
+        return True
+    if re.fullmatch(r"https?://\S+", s, flags=re.IGNORECASE):
+        return True
+    if re.fullmatch(r"(?:doi:\s*)?10\.\d{4,9}/\S+", s, flags=re.IGNORECASE):
+        return True
+    # Pure numbers / punctuation / single symbol
+    if not re.search(r"[A-Za-z]{2,}", s):
+        return True
+    return False
+
+
+def sanitize_katex(text: str) -> str:
+    """
+    Enforce KaTeX strict-mode rules:
+      - Never allow spacing command (\\, \\; \\: \\! \\quad) immediately before ^ or _.
+        Convert e.g. `150\\,^\\circ` -> `150\\,{}^\\circ`.
+    """
+    return re.sub(r"(\\(?:[,;:!]|quad|qquad))\s*([\^_])", r"\1{}\2", text)
+
+
+def enforce_taiwan_terms(text: str) -> str:
+    """Replace unambiguous Mainland China technical terms with Taiwan academic equivalents."""
+    out = text
+    for src, dst in TAIWAN_TERM_REPLACEMENTS:
+        if src in out:
+            out = out.replace(src, dst)
+    return out
+
+
+def polish_translation(text: str) -> str:
+    """Pass 3 deterministic post-processing (strip think tags, KaTeX lock, Taiwan terms)."""
+    cleaned = strip_thinking_and_fences(text)
+    cleaned = sanitize_katex(cleaned)
+    cleaned = enforce_taiwan_terms(cleaned)
+    return cleaned
+
+
+def build_pass1_sample(blocks: Sequence[Dict[str, Any]], max_chars: int = 6000) -> str:
+    """
+    Select Title, Abstract, Section Headings, and Conclusions for Pass 1
+    so the prompt stays compact for 8K-context local models.
+    """
+    selected: List[str] = []
+    used = 0
+    seen_ids: set[str] = set()
+
+    def add_block(blk: Dict[str, Any]) -> None:
+        nonlocal used
+        bid = blk["id"]
+        if bid in seen_ids:
+            return
+        txt = blk["text"].strip()
+        if not txt:
+            return
+        if used + len(txt) > max_chars and selected:
+            return
+        seen_ids.add(bid)
+        selected.append(f"[{bid}] {txt}")
+        used += len(txt) + 12
+
+    # First ~14 blocks usually cover title, authors, abstract, and start of intro
+    for blk in blocks[:14]:
+        if is_references_heading(blk["text"]):
+            break
+        add_block(blk)
+
+    # All section headings before References
+    ref_idx = len(blocks)
+    for i, blk in enumerate(blocks):
+        if is_references_heading(blk["text"]):
+            ref_idx = i
+            break
+        txt = blk["text"].strip()
+        if len(txt) < 120 and _HEADING_HINT_RE.match(txt):
+            add_block(blk)
+
+    # Last ~8 blocks before References usually cover Conclusions
+    for blk in blocks[max(0, ref_idx - 8) : ref_idx]:
+        add_block(blk)
+
+    return "\n\n".join(selected)
+
+
+class OllamaClient:
+    """Minimal stdlib-only HTTP client for local Ollama `/api/chat` and `/api/tags`."""
+
+    def __init__(
+        self,
+        host: str = DEFAULT_HOST,
+        model: str = DEFAULT_MODEL,
+        num_ctx: int = DEFAULT_NUM_CTX,
+        temperature: float = 0.2,
+        think: bool = False,
+        timeout: int = 300,
+    ) -> None:
+        self.host = host.rstrip("/")
+        if not self.host.startswith(("http://", "https://")):
+            self.host = "http://" + self.host
+        self.model = model
+        self.num_ctx = num_ctx
+        self.temperature = temperature
+        self.think = think
+        self.timeout = timeout
+
+    def list_models(self) -> List[str]:
+        req = urllib.request.Request(f"{self.host}/api/tags", method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.URLError as exc:
+            raise ConnectionError(
+                f"無法連線至 Ollama（{self.host}）。請確認已啟動 Ollama 服務。\n原始錯誤：{exc}"
+            ) from exc
+        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+
+    def ensure_model_available(self) -> None:
+        models = self.list_models()
+        target = self.model
+        # Match exact name or implicit :latest tag
+        candidates = {target, f"{target}:latest"}
+        if any(m in candidates or m.split(":")[0] == target for m in models):
+            return
+        available = ", ".join(models) if models else "(目前尚未下載任何模型)"
+        raise RuntimeError(
+            f"Ollama 找不到模型 '{target}'。\n"
+            f"請先在終端機執行：ollama pull {target}\n"
+            f"目前本機已安裝的模型：{available}"
+        )
+
+    def chat(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        json_mode: bool = False,
+        think: Optional[bool] = None,
+        retries: int = 2,
+    ) -> str:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "options": {
+                "temperature": self.temperature,
+                "num_ctx": self.num_ctx,
+            },
+        }
+        if json_mode:
+            payload["format"] = "json"
+        use_think = self.think if think is None else think
+        payload["think"] = use_think
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        last_err: Optional[Exception] = None
+
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(
+                f"{self.host}/api/chat",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                msg = data.get("message") or {}
+                return str(msg.get("content", "")).strip()
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                # Some older Ollama versions reject the `think` field with HTTP 400
+                if exc.code == 400 and "think" in payload and "think" in err_body.lower():
+                    payload.pop("think", None)
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    continue
+                last_err = RuntimeError(f"Ollama HTTP {exc.code}: {err_body}")
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+
+        raise RuntimeError(f"Ollama API 呼叫失敗（重試 {retries} 次後放棄）：{last_err}")
+
+
+def extract_glossary_pass1(
+    client: OllamaClient,
+    blocks: Sequence[Dict[str, Any]],
+) -> str:
+    """Pass 1: Extract core thesis + English-Traditional Chinese glossary."""
+    sample_text = build_pass1_sample(blocks)
+    system_prompt = (
+        "你是專精於化學工程、材料科學與能源領域的台灣學術論文翻譯專家。"
+        "請使用道地的台灣繁體中文學術用語，嚴禁使用中國大陸詞彙。"
+    )
+    user_prompt = (
+        "以下是英文學術論文的標題、摘要、各節標題與結論摘錄。\n"
+        "請完成 Pass 1 任務：\n"
+        "1. 用 2–3 句繁體中文摘要本文核心論點與研究方法。\n"
+        "2. 列出本文最重要的 15–25 個專有名詞與縮寫之「英文 → 台灣繁體中文」對照表。\n"
+        "   （務必遵守以下台灣用語規範，不可違反）：\n"
+        f"{TAIWAN_GLOSSARY_BASELINE}\n"
+        "請直接輸出精簡的純文字摘要與術語清單，不要加多餘開場白。\n\n"
+        f"=== 論文摘錄 ===\n{sample_text}"
+    )
+    raw = client.chat(system_prompt, user_prompt, json_mode=False)
+    return polish_translation(raw)
+
+
+def _build_pass2_system_prompt(glossary: str) -> str:
+    return (
+        "你是專精於化學工程、材料科學與能源領域的台灣學術論文精譯專家。\n"
+        "請嚴格遵守以下翻譯規範：\n"
+        "1. 使用流暢、精準的台灣學術繁體中文，消除直譯與機翻感，絕不使用簡體字或中國大陸用語。\n"
+        "2. 強制遵守台灣用語規範：\n"
+        f"{TAIWAN_GLOSSARY_BASELINE}\n"
+        "3. 本文專屬術語與語境對照表（全文務必一致）：\n"
+        f"{glossary}\n"
+        "4. 首次出現的關鍵專有名詞請標註原文，格式如「布朗斯特酸位點（Brønsted acid sites, BAS）」；後續統一使用繁體中文或縮寫。\n"
+        "5. 標題使用 Markdown 語法（主標題 `#`，大節 `##`，小節 `###`）；圖表標題使用 `**圖 1：**` / `**表 1：**`；若原文為 Markdown 表格請保留表格結構並翻譯表頭與文字。\n"
+        "6. 所有化學式、數學式與數值單位務必以合法 LaTeX 包裹（行內 `$...$`、獨立公式 `$$...$$`），例如 `$\\text{CO}_2$`、`$90^\\circ\\text{C}$`。\n"
+        "   【KaTeX 嚴格禁令】：絕對不可在 `\\,`、`\\;`、`\\:`、`\\!` 後直接接 `^` 或 `_`（例如禁止 `150\\,^\\circ\\text{C}`，必須寫成 `$150^\\circ\\text{C}$` 或 `$150\\,{}^\\circ\\text{C}$`）。\n"
+        "7. 完整保留所有文獻引用編號與格式（如 `[1–3]`、`[12, 13]`），不可更改任何數值、單位或作者姓名。\n"
+        "8. 期刊頁眉、作者姓名、DOI 與機構名稱維持精簡準確（作者姓名保留英文）。\n"
+    )
+
+
+def translate_batch_pass2(
+    client: OllamaClient,
+    system_prompt: str,
+    batch: Sequence[Dict[str, Any]],
+) -> Dict[str, str]:
+    """
+    Translate a batch of blocks in one JSON-mode Ollama call.
+    Falls back to per-block translation for any missing/malformed IDs.
+    """
+    input_map = {blk["id"]: blk["text"] for blk in batch}
+    user_prompt = (
+        "請將以下 JSON 物件中每個鍵值對應的英文學術段落精譯為台灣繁體中文 Markdown。\n"
+        "【輸出格式要求】：\n"
+        "- 僅輸出一個合法的 JSON 物件，鍵名必須與輸入完全相同，不可增減、合併或改名。\n"
+        "- 每個鍵對應的值為該段落的繁體中文翻譯字串。\n"
+        "- 不要輸出 `<!-- sync: ... -->` 標記（程式會自動補上）。\n\n"
+        f"{json.dumps(input_map, ensure_ascii=False, indent=2)}"
+    )
+
+    results: Dict[str, str] = {}
+    try:
+        raw = client.chat(system_prompt, user_prompt, json_mode=True)
+        cleaned = strip_thinking_and_fences(raw)
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            for bid in input_map:
+                val = parsed.get(bid)
+                if isinstance(val, str) and val.strip():
+                    results[bid] = polish_translation(val)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Fallback: individually translate any blocks that failed in batch JSON mode
+    missing = [blk for blk in batch if blk["id"] not in results]
+    for blk in missing:
+        bid = blk["id"]
+        single_prompt = (
+            "請將以下單一英文學術段落精譯為台灣繁體中文 Markdown。\n"
+            "僅輸出翻譯後的 Markdown 內容，不要加任何說明文字、JSON 框或 `<!-- sync -->` 標記：\n\n"
+            f"{blk['text']}"
+        )
+        try:
+            raw_single = client.chat(system_prompt, single_prompt, json_mode=False)
+            translated = polish_translation(raw_single)
+            results[bid] = translated if translated else blk["text"]
+        except Exception:  # noqa: BLE001
+            results[bid] = blk["text"]
+
+    return results
+
+
+def assemble_markdown(
+    blocks: Sequence[Dict[str, Any]],
+    translations: Dict[str, str],
+    frontmatter: str = "",
+) -> str:
+    """Assemble final Markdown with 100% verbatim sync markers."""
+    lines: List[str] = []
+    for blk in blocks:
+        meta = {
+            "id": blk["id"],
+            "page": blk["page"],
+            "bbox": blk["bbox"],
+        }
+        lines.append(f"<!-- sync: {json.dumps(meta, ensure_ascii=False)} -->")
+        body = translations.get(blk["id"], blk["text"]).strip()
+        lines.append(body)
+        lines.append("")
+    return frontmatter + "\n".join(lines)
+
+
+def translate_pdf(
+    pdf_path: Path,
+    *,
+    output_path: Optional[Path] = None,
+    suffix: str = "",
+    client: OllamaClient,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    skip_references: bool = True,
+    emit_frontmatter: bool = True,
+    detect_tables: bool = True,
+    resume: bool = True,
+    progress_cb: Optional[Callable[[str], None]] = None,
+) -> Path:
+    """Run the full Step 0 + Pass 1–3 local translation pipeline for a single PDF."""
+    log = progress_cb or (lambda msg: print(msg, flush=True))
+
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"找不到 PDF 檔案：{pdf_path}")
+
+    out_path = output_path or pdf_path.with_name(f"{pdf_path.stem}{suffix}.md")
+    cache_path = out_path.with_suffix(".ollama_cache.json")
+
+    extract_blocks = load_extract_blocks_module()
+    log(f"[Step 0] 正在提取雙欄區塊與座標：{pdf_path.name}")
+    blocks = extract_blocks.extract_pdf_blocks(
+        pdf_path,
+        detect_tables=detect_tables,
+    )
+    if not blocks:
+        raise RuntimeError(f"無法從 PDF 提取任何文字區塊（可能為純掃描圖片檔）：{pdf_path}")
+
+    frontmatter = ""
+    if emit_frontmatter:
+        doi = extract_blocks.detect_pdf_doi(pdf_path)
+        frontmatter = extract_blocks.build_frontmatter(
+            source_pdf=pdf_path.name,
+            doi=doi,
+        )
+
+    # Load checkpoint cache if resuming
+    glossary = ""
+    translations: Dict[str, str] = {}
+    if resume and cache_path.exists():
+        try:
+            cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cache_data.get("source_pdf") == pdf_path.name and cache_data.get("block_count") == len(blocks):
+                glossary = str(cache_data.get("glossary", ""))
+                translations = dict(cache_data.get("translations", {}))
+                log(
+                    f"[續傳] 已載入暫存進度：完成 {len(translations)}/{len(blocks)} 個區塊"
+                )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def save_cache() -> None:
+        cache_payload = {
+            "source_pdf": pdf_path.name,
+            "model": client.model,
+            "block_count": len(blocks),
+            "glossary": glossary,
+            "translations": translations,
+        }
+        cache_path.write_text(
+            json.dumps(cache_payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    # Pass 1: Global context & glossary
+    if not glossary:
+        t0 = time.time()
+        log(f"[Pass 1] 正在抽取全文語境與台灣術語表（模型：{client.model}）...")
+        glossary = extract_glossary_pass1(client, blocks)
+        save_cache()
+        log(f"[Pass 1] 完成（耗時 {time.time() - t0:.1f}s）")
+
+    system_prompt = _build_pass2_system_prompt(glossary)
+
+    # Partition blocks: body vs references / passthrough
+    to_translate: List[Dict[str, Any]] = []
+    in_references = False
+    ref_skipped = 0
+    for blk in blocks:
+        bid = blk["id"]
+        txt = blk["text"]
+        if skip_references and not in_references and is_references_heading(txt):
+            in_references = True
+            if bid not in translations:
+                translations[bid] = "### 參考文獻"
+            continue
+        if in_references:
+            if bid not in translations:
+                translations[bid] = sanitize_katex(txt)
+            ref_skipped += 1
+            continue
+        if is_passthrough_block(txt):
+            if bid not in translations:
+                translations[bid] = txt
+            continue
+        if bid not in translations:
+            to_translate.append(blk)
+
+    total_batches = (len(to_translate) + batch_size - 1) // batch_size
+    log(
+        f"[Pass 2] 總區塊 {len(blocks)} 個｜待翻譯 {len(to_translate)} 個（分 {total_batches} 批，每批 {batch_size} 塊）"
+        + (f"｜略過參考文獻 {ref_skipped} 塊" if ref_skipped else "")
+    )
+
+    t_start = time.time()
+    for idx in range(0, len(to_translate), batch_size):
+        batch = to_translate[idx : idx + batch_size]
+        batch_num = idx // batch_size + 1
+        t_b = time.time()
+        batch_res = translate_batch_pass2(client, system_prompt, batch)
+        translations.update(batch_res)
+        save_cache()
+        done_cnt = min(idx + len(batch), len(to_translate))
+        elapsed = time.time() - t_b
+        log(
+            f"  -> 批次 {batch_num}/{total_batches} 完成"
+            f"（{done_cnt}/{len(to_translate)} 塊，本批 {elapsed:.1f}s）"
+        )
+
+    # Pass 3: Assemble & verify 100% sync tag alignment
+    final_md = assemble_markdown(blocks, translations, frontmatter=frontmatter)
+    sync_count = len(re.findall(r"<!-- sync: .*? -->", final_md))
+    if sync_count != len(blocks):
+        raise RuntimeError(
+            f"Sync 座標標記數量不符：預期 {len(blocks)}，實際 {sync_count}"
+        )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(final_md, encoding="utf-8")
+
+    # Clean up checkpoint file after successful write
+    if cache_path.exists():
+        try:
+            cache_path.unlink()
+        except OSError:
+            pass
+
+    log(
+        f"[完成] 已輸出：{out_path}\n"
+        f"       座標標記：{sync_count}/{len(blocks)}（100% 對齊）｜總耗時：{time.time() - t_start:.1f}s"
+    )
+    return out_path
+
+
+def collect_pdf_inputs(paths: Sequence[Path], recursive: bool = False) -> List[Path]:
+    """Expand CLI file/directory arguments into a sorted list of PDF paths."""
+    pdfs: List[Path] = []
+    seen: set[Path] = set()
+    for p in paths:
+        if p.is_dir():
+            it = p.rglob("*.pdf") if recursive else p.glob("*.pdf")
+            for child in sorted(it):
+                resolved = child.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    pdfs.append(child)
+        elif p.is_file() and p.suffix.lower() == ".pdf":
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                pdfs.append(p)
+        else:
+            print(f"[略過] 非 PDF 檔案或路徑不存在：{p}", file=sys.stderr)
+    return pdfs
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="使用本機 Ollama 模型（預設 gemma4:12b）將雙欄英文學術 PDF 精譯為台灣繁體中文 Markdown。"
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        type=Path,
+        help="一或多個 PDF 檔案路徑或包含 PDF 的資料夾",
+    )
+    parser.add_argument(
+        "-m",
+        "--model",
+        default=DEFAULT_MODEL,
+        help=f"Ollama 模型名稱（預設：{DEFAULT_MODEL}，例如 gemma4:12b-it-qat 或 qwen3:14b）",
+    )
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_HOST,
+        help=f"Ollama API 位址（預設：{DEFAULT_HOST}）",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        help="單檔翻譯時可指定輸出 .md 路徑（預設與原 PDF 同目錄同名）",
+    )
+    parser.add_argument(
+        "--suffix",
+        default="",
+        help="輸出檔名後綴（預設空字串，產出 <原檔名>.md；可設為 _zh 產出 <原檔名>_zh.md）",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=DEFAULT_BATCH_SIZE,
+        help=f"每批送給模型的段落數（預設：{DEFAULT_BATCH_SIZE}）",
+    )
+    parser.add_argument(
+        "--num-ctx",
+        type=int,
+        default=DEFAULT_NUM_CTX,
+        help=f"Ollama 上下文視窗大小（預設：{DEFAULT_NUM_CTX}，適合 11–12 GB VRAM）",
+    )
+    parser.add_argument(
+        "--temperature",
+        type=float,
+        default=0.2,
+        help="模型採樣溫度（預設：0.2，較低以維持學術精確度）",
+    )
+    parser.add_argument(
+        "--think",
+        action="store_true",
+        help="啟用模型思考模式（預設關閉以提升翻譯速度）",
+    )
+    parser.add_argument(
+        "--translate-references",
+        action="store_true",
+        help="連同 References 區段一併送交模型（預設略過以節省時間並保留引用原文）",
+    )
+    parser.add_argument(
+        "--no-frontmatter",
+        action="store_true",
+        help="不在 .md 檔頭加入 YAML frontmatter",
+    )
+    parser.add_argument(
+        "--no-tables",
+        action="store_true",
+        help="停用自動表格偵測",
+    )
+    parser.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="忽略先前的斷點續傳暫存檔，強制從頭重譯",
+    )
+    parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="當輸入為資料夾時，遞迴掃描子資料夾內的 PDF",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=int,
+        default=300,
+        help="單次 Ollama API 逾時秒數（預設：300）",
+    )
+
+    args = parser.parse_args(argv)
+    pdfs = collect_pdf_inputs(args.inputs, recursive=args.recursive)
+    if not pdfs:
+        print("錯誤：未找到任何可翻譯的 PDF 檔案。", file=sys.stderr)
+        return 1
+    if args.output and len(pdfs) > 1:
+        print("錯誤：同時處理多個 PDF 時無法使用 -o/--output，請改用 --suffix。", file=sys.stderr)
+        return 1
+
+    client = OllamaClient(
+        host=args.host,
+        model=args.model,
+        num_ctx=args.num_ctx,
+        temperature=args.temperature,
+        think=args.think,
+        timeout=args.timeout,
+    )
+    try:
+        client.ensure_model_available()
+    except Exception as exc:  # noqa: BLE001
+        print(f"錯誤：{exc}", file=sys.stderr)
+        return 1
+
+    failed = 0
+    for idx, pdf in enumerate(pdfs, start=1):
+        print(f"\n================ [{idx}/{len(pdfs)}] {pdf.name} ================", flush=True)
+        try:
+            translate_pdf(
+                pdf,
+                output_path=args.output,
+                suffix=args.suffix,
+                client=client,
+                batch_size=max(1, args.batch_size),
+                skip_references=not args.translate_references,
+                emit_frontmatter=not args.no_frontmatter,
+                detect_tables=not args.no_tables,
+                resume=not args.no_resume,
+            )
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            print(f"[失敗] {pdf.name}：{exc}", file=sys.stderr)
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

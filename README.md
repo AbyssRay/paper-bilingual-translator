@@ -62,6 +62,21 @@ python3 paper-bilingual-translator/scripts/extract_blocks.py "paper.pdf" --forma
 2. **Pass 2（結構化逐節精譯）**：逐節翻譯並完整保留每段上方的 `<!-- sync: ... -->` 標記；首次出現的關鍵術語採「繁體中文（原文）」格式標註。
 3. **Pass 3（台灣學術繁中潤飾與公式鎖定）**：強制轉換為台灣慣用學術與工程詞彙（如：雷射、資訊、強健性、擔體、模擬、最佳化），鎖定所有 LaTeX 公式（`$...$`）與文獻引用編號，最終輸出 `<原檔名>_zh.md` 並寫回 `Paper_Translate` 資料夾。
 
+#### 本機離線精譯（Ollama + `gemma4:12b` / `qwen3:14b`）
+若希望於個人電腦完全離線將本機 PDF 精譯為相容 `BilingualReader.html` 的 `.md` 檔（零 API 費用），可使用內建的 [`scripts/ollama_translate.py`](./scripts/ollama_translate.py)：
+1. 安裝並啟動 [Ollama](https://ollama.com/)，下載建議模型（11–12 GB VRAM 如 RTX 2080 Ti 推薦 `gemma4:12b` 或 `gemma4:12b-it-qat`）：
+   ```bash
+   ollama pull gemma4:12b
+   ```
+2. **Windows 最簡用法**：直接將一或多個 `.pdf` 檔（或資料夾）拖曳至專案根目錄的 [`translate_drag_drop.bat`](./translate_drag_drop.bat) 圖示上放開，即會自動在原 PDF 同目錄產出同名 `.md`。
+3. **命令列用法**：
+   ```bash
+   python scripts/ollama_translate.py "paper.pdf" --model gemma4:12b
+   # 或指定整個資料夾 / 切換模型：
+   python scripts/ollama_translate.py "./pdfs" --model qwen3:14b --batch-size 6
+   ```
+   * 由 Python 程式 100% 鎖定 `<!-- sync: ... -->` 座標與 YAML frontmatter、自動略過 References 區段、支援斷點續傳（`.ollama_cache.json`），並自動執行 Pass 3 KaTeX 語法修正與台灣化工／工程詞彙檢查。
+
 ---
 
 ### 3. 軌道 B：離線雙欄同步閱讀（`BilingualReader.html`）

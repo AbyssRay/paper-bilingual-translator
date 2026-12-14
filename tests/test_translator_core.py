@@ -108,3 +108,85 @@ def test_detect_pdf_doi_and_frontmatter(tmp_path: Path) -> None:
     assert 'doi: "10.1016/j.jcat.2025.115999"' in fm
     assert 'paper_id: "doi:10.1016/j.jcat.2025.115999"' in fm
 
+
+def test_ollama_translate_postprocessing_helpers() -> None:
+    ollama_mod = _load_module(
+        "ollama_translate",
+        REPO_ROOT / "scripts" / "ollama_translate.py",
+    )
+    assert ollama_mod.sanitize_katex(r"$150\,^\circ\text{C}$") == r"$150\,{}^\circ\text{C}$"
+    assert (
+        ollama_mod.enforce_taiwan_terms("該催化劑在工況下經表徵分析並以氮氣吹掃")
+        == "該觸媒在操作條件下經特性分析並以氮氣吹驅"
+    )
+    assert ollama_mod.strip_thinking_and_fences("<think>reasoning</think>\n```json\n{\"a\": 1}\n```") == '{"a": 1}'
+    assert ollama_mod.is_references_heading("References")
+    assert ollama_mod.is_references_heading("5. Bibliography")
+    assert not ollama_mod.is_references_heading("References to previous studies show...")
+    assert ollama_mod.is_passthrough_block("https://doi.org/10.1016/j.fuel.2025.135130")
+    assert not ollama_mod.is_passthrough_block("Fast CO2 desorption in amine solution")
+
+
+def test_ollama_translate_pdf_end_to_end_mocked(tmp_path: Path) -> None:
+    import json
+    import re
+
+    ollama_mod = _load_module(
+        "ollama_translate",
+        REPO_ROOT / "scripts" / "ollama_translate.py",
+    )
+    pdf_path = tmp_path / "sample_paper.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((60, 80), "Fast CO2 Desorption Study", fontsize=14)
+    page.insert_textbox(
+        fitz.Rect(60, 120, 540, 220),
+        "Abstract: This catalyst lowers regeneration heat duty at 90 C.",
+        fontsize=10,
+    )
+    page.insert_text((60, 260), "References", fontsize=12)
+    page.insert_textbox(
+        fitz.Rect(60, 285, 540, 340),
+        "[1] Rochelle GT. Amine scrubbing for CO2 capture. Science 2009.",
+        fontsize=10,
+    )
+    doc.save(pdf_path)
+    doc.close()
+
+    class _FakeOllamaClient:
+        model = "gemma4:12b"
+
+        def chat(self, system_prompt: str, user_prompt: str, *, json_mode: bool = False, **kwargs) -> str:
+            if not json_mode:
+                return "- catalyst → 觸媒\n- regeneration heat duty → 再生熱負荷"
+            # Extract JSON payload from prompt and translate each block
+            m = re.search(r"(\{[\s\S]*\})\s*$", user_prompt)
+            assert m
+            inp = json.loads(m.group(1))
+            out = {}
+            for k, v in inp.items():
+                if "Abstract" in v:
+                    out[k] = "摘要：此催化劑可在 $90\\,^\\circ\\text{C}$ 降低再生熱負荷。"
+                else:
+                    out[k] = f"# {v}（繁中精譯）"
+            return json.dumps(out, ensure_ascii=False)
+
+    out_md = ollama_mod.translate_pdf(
+        pdf_path,
+        client=_FakeOllamaClient(),
+        batch_size=4,
+        skip_references=True,
+        progress_cb=lambda _: None,
+    )
+    assert out_md == tmp_path / "sample_paper.md"
+    content = out_md.read_text(encoding="utf-8")
+    assert 'source_pdf: "sample_paper.pdf"' in content
+    # Mainland term auto-corrected and KaTeX spacing-superscript fixed
+    assert "此觸媒可在 $90\\,{}^\\circ\\text{C}$ 降低再生熱負荷。" in content
+    # References section preserved verbatim
+    assert "### 參考文獻" in content
+    assert "[1] Rochelle GT. Amine scrubbing for CO2 capture. Science 2009." in content
+    # Checkpoint cache cleaned up after success
+    assert not out_md.with_suffix(".ollama_cache.json").exists()
+
+
