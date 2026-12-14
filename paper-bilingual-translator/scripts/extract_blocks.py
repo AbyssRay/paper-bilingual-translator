@@ -170,6 +170,11 @@ def extract_page_tables(
         md_table = table_to_markdown(page, tbl)
         if not md_table:
             continue
+        # Skip Elsevier-style page-1 "ARTICLE INFO | ABSTRACT" layout boxes misdetected as data tables
+        if page_num == 1:
+            compact_hdr = re.sub(r"\s+", "", md_table[:180]).upper()
+            if "ARTICLEINFO" in compact_hdr and "ABSTRACT" in compact_hdr:
+                continue
         x0, y0, x1, y1 = tbl.bbox
         nx0 = round(max(0.0, min(1.0, x0 / w)), 4)
         ny0 = round(max(0.0, min(1.0, y0 / h)), 4)
@@ -240,12 +245,51 @@ def _is_two_column_page(blocks: List[Dict[str, Any]]) -> bool:
     )
 
 
+def _is_truly_full_width(
+    blk: Dict[str, Any],
+    all_blocks: List[Dict[str, Any]],
+) -> bool:
+    """
+    Determine whether a block truly spans the page width (acting as a vertical
+    band separator). Rejects right-offset wide columns (such as Elsevier's
+    Abstract beside a narrow left Keywords sidebar) so they stay intact in the
+    right column instead of interleaving line-by-line with the sidebar.
+    """
+    if blk.get("force_full_width"):
+        return True
+    nx0, ny0, nx1, ny1 = blk["bbox"]
+    if not is_full_width(nx0, nx1):
+        return False
+
+    # Any horizontally disjoint block overlapping vertically means this is NOT full-width
+    for other in all_blocks:
+        if other is blk:
+            continue
+        ox0, oy0, ox1, oy1 = other["bbox"]
+        v_overlap = min(ny1, oy1) - max(ny0, oy0)
+        if v_overlap > 0.002 and (ox1 <= nx0 - 0.015 or ox0 >= nx1 + 0.015):
+            return False
+
+    # Right-offset wide column (e.g. Abstract continuing below a shorter left Keywords sidebar)
+    if nx0 >= 0.28 and nx1 > 0.72:
+        for other in all_blocks:
+            if other is blk:
+                continue
+            ox0, oy0, ox1, oy1 = other["bbox"]
+            if ox1 <= nx0 - 0.015 and -0.02 <= (ny0 - oy0) <= 0.25:
+                return False
+
+    return True
+
+
 def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Sort blocks on a page in reading order:
-    Full-width blocks (title, abstract, wide tables/figures) act as vertical
-    band separators. Within each band, left-column blocks come top-to-bottom,
-    followed by right-column blocks top-to-bottom.
+    Full-width blocks (title, wide tables/figures) act as vertical band
+    separators. Within each band, left-column blocks come top-to-bottom,
+    followed by right-column blocks top-to-bottom. Handles both symmetric
+    two-column layouts and asymmetric sidebar+wide-column bands (e.g., Elsevier
+    ARTICLE INFO/Keywords + ABSTRACT).
     """
     if not blocks:
         return []
@@ -258,34 +302,80 @@ def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             blk["_side"] = "single"
         return ordered
 
-    # Sort vertically first, then partition by full-width blocks
+    # Sort vertically first, then partition by truly full-width blocks
     blocks_by_y = sorted(blocks, key=lambda b: (b["bbox"][1], b["bbox"][0]))
     ordered: List[Dict[str, Any]] = []
-    band_left: List[Dict[str, Any]] = []
-    band_right: List[Dict[str, Any]] = []
+    current_band: List[Dict[str, Any]] = []
 
-    def flush_band() -> None:
+    def _flush_symmetric(items: List[Dict[str, Any]]) -> None:
+        band_left: List[Dict[str, Any]] = []
+        band_right: List[Dict[str, Any]] = []
+        for b in items:
+            center_x = (b["bbox"][0] + b["bbox"][2]) / 2.0
+            if center_x < 0.5:
+                band_left.append(b)
+            else:
+                band_right.append(b)
         band_left.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
         band_right.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+        for b in band_left:
+            b["_side"] = "left"
+        for b in band_right:
+            b["_side"] = "right"
         ordered.extend(band_left)
         ordered.extend(band_right)
-        band_left.clear()
-        band_right.clear()
+
+    def flush_band() -> None:
+        if not current_band:
+            return
+        # Detect asymmetric sub-band (e.g., narrow left sidebar x1 <= 0.30 + wide right column crossing center x0 in [0.28, 0.45], x1 > 0.72)
+        asym_right = [
+            b
+            for b in current_band
+            if 0.28 <= b["bbox"][0] <= 0.45 and b["bbox"][2] > 0.72
+        ]
+        if asym_right:
+            split_x = min(b["bbox"][0] for b in asym_right) - 0.02
+            asym_min_y = min(b["bbox"][1] for b in asym_right) - 0.03
+            asym_max_y = max(b["bbox"][3] for b in asym_right) + 0.01
+            has_narrow_left = any(
+                b["bbox"][2] <= split_x and b["bbox"][1] <= asym_max_y and b["bbox"][3] >= asym_min_y
+                for b in current_band
+            )
+            if has_narrow_left:
+                above = [b for b in current_band if b["bbox"][3] < asym_min_y]
+                asym_items = [b for b in current_band if asym_min_y <= b["bbox"][1] <= asym_max_y and b not in above]
+                below = [b for b in current_band if b not in above and b not in asym_items]
+
+                if above:
+                    _flush_symmetric(above)
+
+                a_left = [b for b in asym_items if b["bbox"][0] < split_x]
+                a_right = [b for b in asym_items if b["bbox"][0] >= split_x]
+                a_left.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+                a_right.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
+                for b in a_left:
+                    b["_side"] = "left"
+                for b in a_right:
+                    b["_side"] = "right"
+                ordered.extend(a_left)
+                ordered.extend(a_right)
+
+                if below:
+                    _flush_symmetric(below)
+                current_band.clear()
+                return
+
+        _flush_symmetric(current_band)
+        current_band.clear()
 
     for blk in blocks_by_y:
-        nx0, _, nx1, _ = blk["bbox"]
-        if blk.get("force_full_width") or is_full_width(nx0, nx1):
+        if _is_truly_full_width(blk, blocks_by_y):
             flush_band()
             blk["_side"] = "full"
             ordered.append(blk)
         else:
-            center_x = (nx0 + nx1) / 2.0
-            if center_x < 0.5:
-                blk["_side"] = "left"
-                band_left.append(blk)
-            else:
-                blk["_side"] = "right"
-                band_right.append(blk)
+            current_band.append(blk)
 
     flush_band()
     return ordered

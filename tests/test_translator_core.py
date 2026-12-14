@@ -192,3 +192,51 @@ def test_ollama_translate_pdf_end_to_end_mocked(tmp_path: Path) -> None:
     assert not out_md.with_suffix(".ollama_cache.json").exists()
 
 
+def test_extract_blocks_asymmetric_keywords_and_abstract(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "elsevier_style.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    # Full-width title
+    page.insert_text((40, 70), "Fast CO2 Desorption Using Acidic Ionic Liquids", fontsize=14)
+    # Narrow left sidebar (ARTICLE INFO + Keywords)
+    page.insert_textbox(
+        fitz.Rect(40, 120, 145, 240),
+        "ARTICLE INFO\nKeywords:\nCO2 capture\nMEA solution\nHeat duty",
+        fontsize=9,
+    )
+    # Wide right Abstract crossing page center (x0 ~ 0.34, x1 ~ 0.93)
+    page.insert_textbox(
+        fitz.Rect(210, 120, 570, 320),
+        "ABSTRACT\nTo encourage industrial CO2 capture, lowering solvent regeneration heat duty is essential. "
+        "Twelve ionic liquids were tested in rich MEA solution at 90 C, and HOOCMIMCl showed the highest catalytic performance.",
+        fontsize=10,
+    )
+    # Symmetric two-column body below
+    page.insert_textbox(
+        fitz.Rect(40, 360, 290, 520),
+        "1. Introduction\nLeft column introduction paragraph begins here.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        fitz.Rect(315, 360, 570, 520),
+        "Right column introduction paragraph continues here.",
+        fontsize=10,
+    )
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    texts = [b["text"] for b in blocks]
+    joined = "\n---\n".join(texts)
+
+    # Keywords must not interleave inside Abstract, and Abstract must come before Introduction
+    kw_idx = next(i for i, t in enumerate(texts) if "Keywords" in t)
+    abs_idx = next(i for i, t in enumerate(texts) if "To encourage industrial" in t)
+    intro_idx = next(i for i, t in enumerate(texts) if "1. Introduction" in t)
+    assert kw_idx < abs_idx < intro_idx, f"Unexpected order:\n{joined}"
+    # Entire abstract should stay together without being split by Heat duty
+    assert "Heat duty" not in texts[abs_idx]
+    assert "HOOCMIMCl" in texts[abs_idx]
+
+
+
