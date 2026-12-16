@@ -100,7 +100,220 @@
   }
   .cloud-guide ol { margin: 6px 0 0; padding-left: 18px; }
   .cloud-guide li { margin-bottom: 4px; }
+
+  /* =========================================================================
+     Mobile-Only Responsive Layer (<= 820px) — Zero impact on Desktop (> 820px)
+     ========================================================================= */
+  #mobileViewBar,
+  #mobileToolsToggle,
+  #mobileJumpPdfBtn {
+    display: none;
+  }
+
+  @media (max-width: 820px) {
+    html, body {
+      height: 100%;
+      overflow: hidden;
+    }
+
+    header.toolbar {
+      padding: 6px 10px !important;
+      gap: 6px !important;
+      flex-wrap: wrap !important;
+      min-height: 44px;
+    }
+
+    header.toolbar .brand {
+      font-size: 14px !important;
+    }
+
+    /* Collapse secondary desktop toolbar items by default on mobile */
+    body:not(.mobile-tools-open) header.toolbar .toolbar-group:first-child label,
+    body:not(.mobile-tools-open) header.toolbar .toolbar-group:first-child .file-pill,
+    body:not(.mobile-tools-open) header.toolbar .toolbar-group:nth-child(2) {
+      display: none !important;
+    }
+
+    body.mobile-tools-open header.toolbar .toolbar-group {
+      width: 100%;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    header.toolbar .kbd-hint {
+      display: none !important;
+    }
+
+    #mobileToolsToggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-left: auto;
+      background: #334155;
+      color: #f8fafc;
+      border: 1px solid #475569;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    main.workspace {
+      flex-direction: column !important;
+      height: calc(100dvh - 46px - 56px) !important;
+      position: relative;
+    }
+
+    body.mobile-tools-open main.workspace {
+      height: calc(100dvh - 130px - 56px) !important;
+    }
+
+    #pdf-sidebar:not(.collapsed) {
+      position: fixed !important;
+      top: 46px;
+      left: 0;
+      bottom: 56px;
+      width: 82vw !important;
+      max-width: 300px !important;
+      z-index: 60;
+      box-shadow: 4px 0 24px rgba(15, 23, 42, 0.4);
+    }
+
+    #pdf-pane,
+    #md-pane {
+      width: 100% !important;
+      min-width: 0 !important;
+      height: 100% !important;
+      flex: 1 1 auto !important;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    #md-pane {
+      padding: 16px 14px 72px !important;
+    }
+
+    #md-container {
+      font-size: 16px !important;
+      line-height: 1.78 !important;
+      max-width: 100% !important;
+    }
+
+    #md-container table {
+      display: block;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      font-size: 13px;
+    }
+
+    .sync-block {
+      margin: 6px -6px !important;
+      padding: 8px 10px !important;
+    }
+
+    #pdf-container {
+      padding: 8px 6px 72px !important;
+      gap: 10px !important;
+    }
+
+    /* Mode switching on mobile */
+    body.mobile-mode-md #pdf-pane,
+    body.mobile-mode-md .resizer {
+      display: none !important;
+    }
+
+    body.mobile-mode-pdf #md-pane,
+    body.mobile-mode-pdf .resizer {
+      display: none !important;
+    }
+
+    body.mobile-mode-split #pdf-pane {
+      display: block !important;
+      height: 45% !important;
+      flex: 0 0 45% !important;
+      border-bottom: 3px solid #94a3b8;
+    }
+
+    body.mobile-mode-split #md-pane {
+      display: block !important;
+      height: 55% !important;
+      flex: 1 1 55% !important;
+      padding: 12px 12px 72px !important;
+    }
+
+    body.mobile-mode-split .resizer {
+      display: none !important;
+    }
+
+    /* Bottom thumb-friendly navigation bar */
+    #mobileViewBar {
+      display: flex;
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 56px;
+      background: #0f172a;
+      border-top: 1px solid #334155;
+      z-index: 80;
+      padding: 6px 8px;
+      gap: 6px;
+      box-sizing: border-box;
+      padding-bottom: max(6px, env(safe-area-inset-bottom));
+    }
+
+    .mobile-tab-btn {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      border: 1px solid #334155;
+      background: #1e293b;
+      color: #cbd5e1;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 0 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .mobile-tab-btn.active {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #ffffff;
+    }
+
+    /* Floating "Jump to Original PDF" pill shown when a sync-block is selected in MD mode */
+    #mobileJumpPdfBtn.visible {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      position: fixed;
+      right: 14px;
+      bottom: 68px;
+      z-index: 85;
+      background: #0f172a;
+      color: #fde047;
+      border: 1.5px solid #eab308;
+      border-radius: 999px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 700;
+      box-shadow: 0 6px 20px rgba(15, 23, 42, 0.35);
+      cursor: pointer;
+    }
+  }
 </style>
+<div id="mobileViewBar" role="tablist" aria-label="行動版檢視切換">
+  <button type="button" class="mobile-tab-btn active" id="mobileTabMd" data-mode="md" role="tab" aria-selected="true">📄 精譯全文</button>
+  <button type="button" class="mobile-tab-btn" id="mobileTabPdf" data-mode="pdf" role="tab" aria-selected="false">📑 原文 PDF</button>
+  <button type="button" class="mobile-tab-btn" id="mobileTabSplit" data-mode="split" role="tab" aria-selected="false">⇅ 上下對照</button>
+</div>
+<button type="button" id="mobileJumpPdfBtn" title="切換至原文 PDF 並對齊此段落">📑 跳看原文 PDF</button>
 <div id="cloudLoaderBackdrop" role="dialog" aria-modal="true" aria-labelledby="cloudModalTitle">
   <div class="cloud-card">
     <div class="cloud-head">
@@ -353,6 +566,52 @@
         await hooks.loadPdfBytes(merged, displayName);
       }
 
+      var lazyPdfPendingId = "";
+      var lazyPdfLoadingPromise = null;
+      var lazyPdfLoaded = false;
+
+      async function triggerLazyPdfLoad(afterLoadCallback) {
+        if (!lazyPdfPendingId || lazyPdfLoaded) {
+          if (typeof afterLoadCallback === "function") afterLoadCallback();
+          return;
+        }
+        if (lazyPdfLoadingPromise) {
+          await lazyPdfLoadingPromise;
+          if (typeof afterLoadCallback === "function") afterLoadCallback();
+          return;
+        }
+        var hooks = window.__cloudReaderHooks;
+        if (!hooks) return;
+        backdrop.classList.add("open");
+        authBtn.disabled = true;
+        setProgress(10);
+        lazyPdfLoadingPromise = (async function () {
+          try {
+            await loadPdfViaGas(lazyPdfPendingId, hooks);
+            lazyPdfLoaded = true;
+            var pdfTabBtn = document.getElementById("mobileTabPdf");
+            if (pdfTabBtn) pdfTabBtn.textContent = "📑 原文 PDF";
+            setProgress(100);
+            setStatus("✅ 原文 PDF 載入完成！", "ok");
+            setTimeout(function () {
+              closeModal();
+              var fitBtn = document.getElementById("zoom-fit");
+              if (fitBtn) fitBtn.click();
+              if (typeof afterLoadCallback === "function") afterLoadCallback();
+            }, 220);
+          } catch (err) {
+            setProgress(-1);
+            setStatus("❌ PDF 載入失敗：" + (err.message || String(err)), "err");
+          } finally {
+            authBtn.disabled = false;
+            lazyPdfLoadingPromise = null;
+          }
+        })();
+        await lazyPdfLoadingPromise;
+      }
+
+      window.__mobileEnsurePdfLoaded = triggerLazyPdfLoad;
+
       async function loadBothViaGas() {
         authBtn.disabled = true;
         setProgress(8);
@@ -364,6 +623,7 @@
             throw new Error("閱讀器尚未初始化完成" + detail + "。");
           }
 
+          var isMobileNarrow = window.innerWidth <= 820;
           const tasks = [];
           if (mdId) {
             tasks.push(
@@ -374,11 +634,26 @@
             );
           }
           if (pdfId) {
-            tasks.push(loadPdfViaGas(pdfId, hooks));
+            if (isMobileNarrow && mdId) {
+              // Mobile Lazy Load: open Markdown immediately; stream PDF only when user switches to PDF/Split
+              lazyPdfPendingId = pdfId;
+              lazyPdfLoaded = false;
+              var pdfTabBtn = document.getElementById("mobileTabPdf");
+              if (pdfTabBtn) pdfTabBtn.textContent = "📑 原文 PDF (按此載入)";
+            } else {
+              tasks.push(loadPdfViaGas(pdfId, hooks).then(function () {
+                lazyPdfLoaded = true;
+              }));
+            }
           }
           await Promise.all(tasks);
           setProgress(100);
-          setStatus("✅ 載入完成！", "ok");
+          setStatus(
+            (isMobileNarrow && mdId && pdfId)
+              ? "✅ 繁中精譯已秒開！（點下方「原文 PDF」即可按需載入原版 PDF）"
+              : "✅ 載入完成！",
+            "ok"
+          );
           setTimeout(closeModal, 300);
         } catch (err) {
           setProgress(-1);
@@ -526,4 +801,99 @@
     backdrop.classList.add("open");
   });
 })();
+
+(function () {
+  "use strict";
+  var viewBar = document.getElementById("mobileViewBar");
+  var jumpBtn = document.getElementById("mobileJumpPdfBtn");
+  var toolbar = document.querySelector("header.toolbar");
+  if (!viewBar || !toolbar) return;
+
+  var firstGroup = toolbar.querySelector(".toolbar-group");
+  if (firstGroup && !document.getElementById("mobileToolsToggle")) {
+    var toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.id = "mobileToolsToggle";
+    toggleBtn.textContent = "⚙️ 工具";
+    toggleBtn.addEventListener("click", function () {
+      var open = document.body.classList.toggle("mobile-tools-open");
+      toggleBtn.textContent = open ? "✕ 收合" : "⚙️ 工具";
+    });
+    firstGroup.appendChild(toggleBtn);
+  }
+
+  var currentMode = "md";
+  var lastSelectedSyncBlock = null;
+  var tabs = viewBar.querySelectorAll(".mobile-tab-btn");
+
+  function setMobileMode(mode, afterSwitchCallback) {
+    currentMode = mode;
+    document.body.classList.remove("mobile-mode-md", "mobile-mode-pdf", "mobile-mode-split");
+    document.body.classList.add("mobile-mode-" + mode);
+    for (var i = 0; i < tabs.length; i++) {
+      var isAct = tabs[i].getAttribute("data-mode") === mode;
+      tabs[i].classList.toggle("active", isAct);
+      tabs[i].setAttribute("aria-selected", isAct ? "true" : "false");
+    }
+    if (jumpBtn) {
+      if (mode !== "md") {
+        jumpBtn.classList.remove("visible");
+      } else if (lastSelectedSyncBlock) {
+        jumpBtn.classList.add("visible");
+      }
+    }
+    if ((mode === "pdf" || mode === "split") && typeof window.__mobileEnsurePdfLoaded === "function") {
+      window.__mobileEnsurePdfLoaded(function () {
+        var fitBtn = document.getElementById("zoom-fit");
+        if (fitBtn) fitBtn.click();
+        if (typeof afterSwitchCallback === "function") afterSwitchCallback();
+      });
+    } else if (mode === "pdf" || mode === "split") {
+      setTimeout(function () {
+        var fitBtn = document.getElementById("zoom-fit");
+        if (fitBtn) fitBtn.click();
+        if (typeof afterSwitchCallback === "function") afterSwitchCallback();
+      }, 60);
+    } else if (typeof afterSwitchCallback === "function") {
+      afterSwitchCallback();
+    }
+  }
+
+  for (var t = 0; t < tabs.length; t++) {
+    tabs[t].addEventListener("click", function () {
+      var targetMode = this.getAttribute("data-mode") || "md";
+      setMobileMode(targetMode);
+    });
+  }
+
+  // Track tapped sync-block in Markdown pane so mobile users can jump to original PDF on demand
+  var mdContainer = document.getElementById("md-container");
+  if (mdContainer && jumpBtn) {
+    mdContainer.addEventListener("click", function (ev) {
+      if (window.innerWidth > 820) return;
+      var blk = ev.target && ev.target.closest ? ev.target.closest(".sync-block") : null;
+      if (blk) {
+        lastSelectedSyncBlock = blk;
+        if (currentMode === "md") {
+          jumpBtn.classList.add("visible");
+        }
+      }
+    });
+
+    jumpBtn.addEventListener("click", function () {
+      var targetBlk = lastSelectedSyncBlock;
+      setMobileMode("pdf", function () {
+        if (targetBlk) {
+          setTimeout(function () {
+            targetBlk.click();
+          }, 120);
+        }
+      });
+    });
+  }
+
+  // Default to full-screen Translated Markdown mode when opened on mobile
+  document.body.classList.add("mobile-mode-md");
+})();
 </script>
+
