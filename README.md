@@ -62,11 +62,12 @@ python3 paper-bilingual-translator/scripts/extract_blocks.py "paper.pdf" --forma
 2. **Pass 2（結構化逐節精譯）**：逐節翻譯並完整保留每段上方的 `<!-- sync: ... -->` 標記；首次出現的關鍵術語採「繁體中文（原文）」格式標註。
 3. **Pass 3（台灣學術繁中潤飾與公式鎖定）**：強制轉換為台灣慣用學術與工程詞彙（如：雷射、資訊、強健性、擔體、模擬、最佳化），鎖定所有 LaTeX 公式（`$...$`）與文獻引用編號，最終輸出 `<原檔名>_zh.md` 並寫回 `Paper_Translate` 資料夾。
 
-#### 本機離線精譯（Ollama + `gemma4-12b-8k`｜RTX 2080 Ti 安全防黑屏預設）
+#### 本機離線精譯（Ollama + `gemma4-12b-8k`｜RTX 2080 Ti 實測安全甜蜜點預設）
 若希望於個人電腦完全離線將本機 PDF 精譯為相容 `BilingualReader.html` 的 `.md` 檔（零 API 費用），可使用內建的 [`scripts/ollama_translate.py`](./scripts/ollama_translate.py) 與 [`translate_drag_drop.bat`](./translate_drag_drop.bat)。
 
-> **⚠️ 硬體規格註記（RTX 2080 Ti / 11 GB VRAM 安全預設）**
-> 目前預設參數（`model=gemma4-12b-8k`、`num_ctx=8192`、`num_gpu=25`、`max_batch_chars=6000`、`cooldown=1.5s`）是專為 **RTX 2080 Ti（11 GB VRAM）** 調校的防黑屏安全設定——刻意透過 `num_gpu=25` 將部分層數卸載至系統 RAM，將專用顯存水位鎖定在 **8.5 GB 以下**，並以單批字元上限與冷卻間隔防止大型表格／長篇綜述撐爆上下文或觸發顯卡過熱保護。
+> **⚠️ 硬體規格註記（RTX 2080 Ti / 11 GB VRAM 實測安全預設）**
+> 目前預設參數（`model=gemma4-12b-8k`、`num_ctx=4096`、`num_gpu=34`、`batch_size=4`、`max_batch_chars=2800`、`cooldown=0.5s`）是專為 **RTX 2080 Ti（11 GB VRAM）** 實測調校的防黑屏高效甜蜜點——將專用顯存精準穩控在 **~8.5 GB**、GPU 使用率 ~77%、核心溫度 ~49 °C（低噪音且遠離黑屏風險），速度大幅優於 `8K / 25 GPU`。
+> 若翻譯時會同時開啟大量瀏覽器分頁或影片，可將 `--num-gpu` 略降至 `33` 保留額外顯存緩衝；若改做長篇文獻彙整需要 8K 上下文，可改傳 `--num-ctx 8192 --num-gpu 25`。
 > **未來升級更高顯存顯卡（如 16–24 GB+ VRAM）時**，可將 `--num-gpu` 改為 `-1`（交由 Ollama 全層載入 GPU）、視顯存調高 `--num-ctx`（例如 `16384`）並改用原版 `gemma4:12b` 或更大模型。
 
 1. **設定 Windows 系統環境變數壓縮 KV Cache**（須設於系統環境變數並**完全關閉重啟 Ollama** 才會對背景服務生效）：
@@ -74,7 +75,7 @@ python3 paper-bilingual-translator/scripts/extract_blocks.py "paper.pdf" --forma
    setx OLLAMA_FLASH_ATTENTION 1
    setx OLLAMA_KV_CACHE_TYPE q8_0
    ```
-2. **建立鎖定 `num_ctx 8192` + `num_gpu 25` 的安全模型 `gemma4-12b-8k`**：
+2. **建立安全底座模型 `gemma4-12b-8k`**（翻譯腳本會於 API 呼叫時覆蓋為 `num_ctx=4096`、`num_gpu=34`）：
    ```bash
    ollama pull gemma4:12b
    ```
@@ -88,16 +89,16 @@ python3 paper-bilingual-translator/scripts/extract_blocks.py "paper.pdf" --forma
    ```bash
    ollama create gemma4-12b-8k -f Modelfile
    ```
-3. **Windows 最簡用法**：直接將一或多個 `.pdf` 檔（或資料夾）拖曳至專案根目錄的 [`translate_drag_drop.bat`](./translate_drag_drop.bat) 圖示上放開，即會以安全模式自動在原 PDF 同目錄產出同名 `.md`。
+3. **Windows 最簡用法**：直接將一或多個 `.pdf` 檔（或資料夾）拖曳至專案根目錄的 [`translate_drag_drop.bat`](./translate_drag_drop.bat) 圖示上放開，即會以安全甜蜜點模式自動在原 PDF 同目錄產出同名 `.md`（中斷後重新拖曳同一 PDF 會自動從 `.ollama_cache.json` 接續進度）。
 4. **命令列用法**：
    ```bash
-   # 使用 RTX 2080 Ti 預設安全參數（gemma4-12b-8k, num_ctx=8192, num_gpu=25）
+   # 使用 RTX 2080 Ti 實測預設參數（gemma4-12b-8k, num_ctx=4096, num_gpu=34）
    python scripts/ollama_translate.py "paper.pdf"
 
    # 未來升級高階顯卡（16-24 GB+ VRAM）解除層數鎖定範例：
    python scripts/ollama_translate.py "./pdfs" --model gemma4:12b --num-gpu -1 --num-ctx 16384 --cooldown 0
    ```
-   * 由 Python 程式 100% 鎖定 `<!-- sync: ... -->` 座標與 YAML frontmatter、自動略過 References 區段、雙重上限分批（最多 6 塊且單批 $\le 6000$ 字元）、支援斷點續傳（`.ollama_cache.json`），並自動執行 Pass 3 KaTeX 語法修正與台灣化工／工程詞彙檢查。
+   * 由 Python 程式 100% 鎖定 `<!-- sync: ... -->` 座標與 YAML frontmatter、自動略過 References 區段、雙重上限分批（最多 4 塊且單批 $\le 2800$ 字元）、支援斷點續傳（`.ollama_cache.json`），並自動執行 Pass 3 KaTeX 語法修正與台灣化工／工程詞彙檢查。
 
 ---
 

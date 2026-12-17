@@ -33,15 +33,16 @@ EXTRACT_BLOCKS_PATH = (
     REPO_ROOT / "paper-bilingual-translator" / "scripts" / "extract_blocks.py"
 )
 
-# Default safety profile tuned for RTX 2080 Ti (11 GB VRAM, keeping dedicated VRAM < 8.5 GB).
+# Default safety profile tuned & verified on RTX 2080 Ti (11 GB VRAM):
+#   4K context + 34 GPU layers -> dedicated VRAM ~8.5 GB, ~77% GPU util, ~49°C.
 # When upgrading to a 16-24+ GB GPU, raise --num-ctx or pass --num-gpu -1 for full GPU offload.
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4-12b-8k")
 DEFAULT_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-DEFAULT_NUM_CTX = 8192
-DEFAULT_NUM_GPU = 25
-DEFAULT_BATCH_SIZE = 6
-DEFAULT_MAX_BATCH_CHARS = 6000
-DEFAULT_COOLDOWN_SEC = 1.5
+DEFAULT_NUM_CTX = 4096
+DEFAULT_NUM_GPU = 34
+DEFAULT_BATCH_SIZE = 4
+DEFAULT_MAX_BATCH_CHARS = 2800
+DEFAULT_COOLDOWN_SEC = 0.5
 
 # Mandatory Taiwan academic & chemical-engineering terminology baseline
 TAIWAN_GLOSSARY_BASELINE = """\
@@ -216,10 +217,10 @@ def polish_translation(text: str) -> str:
     return cleaned
 
 
-def build_pass1_sample(blocks: Sequence[Dict[str, Any]], max_chars: int = 6000) -> str:
+def build_pass1_sample(blocks: Sequence[Dict[str, Any]], max_chars: int = 4000) -> str:
     """
     Select Title, Abstract, Section Headings, and Conclusions for Pass 1
-    so the prompt stays compact for 8K-context local models.
+    so the prompt stays compact for 4K-context local models.
     """
     selected: List[str] = []
     used = 0
@@ -740,7 +741,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--max-batch-chars",
         type=int,
         default=DEFAULT_MAX_BATCH_CHARS,
-        help=f"單批總字元上限，避免大表格／長段撐爆 8K 上下文（預設：{DEFAULT_MAX_BATCH_CHARS}）",
+        help=f"單批總字元上限，避免大表格／長段撐爆上下文（預設：{DEFAULT_MAX_BATCH_CHARS}）",
     )
     parser.add_argument(
         "--num-ctx",

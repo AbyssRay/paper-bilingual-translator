@@ -7,9 +7,9 @@ rem  Local Ollama Academic PDF Translator - Windows Drag-and-Drop Launcher
 rem  Usage: Drag and drop one or more .pdf files or folders onto this .bat
 rem  Output: Same folder & basename .md - 100% compatible with BilingualReader.html
 rem
-rem  [Hardware Profile: RTX 2080 Ti - 11 GB VRAM Safe Anti-Black-Screen Defaults]
-rem    - Model: gemma4-12b-8k [Modelfile locks num_ctx=8192 + num_gpu=25]
-rem    - Explicit --num-ctx 8192 & --num-gpu 25 keep dedicated VRAM < 8.5 GB
+rem  [Hardware Profile: RTX 2080 Ti - 11 GB VRAM Verified Sweet-Spot Defaults]
+rem    - Model: gemma4-12b-8k [overridden via API to num_ctx=4096 + num_gpu=34]
+rem    - Verified on RTX 2080 Ti: dedicated VRAM ~8.5 GB, ~77% GPU util, ~49 C
 rem    - Note: Set OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q8_0 in
 rem      Windows System Environment Variables and restart Ollama for KV cache
 rem      compression to take effect on the background Ollama server.
@@ -17,11 +17,11 @@ rem    - Future GPU upgrade [16-24+ GB VRAM]: set NUM_GPU=-1 and raise NUM_CTX.
 rem ============================================================================
 
 set "MODEL=gemma4-12b-8k"
-set "NUM_CTX=8192"
-set "NUM_GPU=25"
-set "BATCH_SIZE=6"
-set "MAX_BATCH_CHARS=6000"
-set "COOLDOWN=1.5"
+set "NUM_CTX=4096"
+set "NUM_GPU=34"
+set "BATCH_SIZE=4"
+set "MAX_BATCH_CHARS=2800"
+set "COOLDOWN=0.5"
 
 rem Force UTF-8 output for Python on Windows
 set "PYTHONUTF8=1"
