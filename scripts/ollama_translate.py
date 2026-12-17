@@ -33,10 +33,15 @@ EXTRACT_BLOCKS_PATH = (
     REPO_ROOT / "paper-bilingual-translator" / "scripts" / "extract_blocks.py"
 )
 
-DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4:12b")
+# Default safety profile tuned for RTX 2080 Ti (11 GB VRAM, keeping dedicated VRAM < 8.5 GB).
+# When upgrading to a 16-24+ GB GPU, raise --num-ctx or pass --num-gpu -1 for full GPU offload.
+DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "gemma4-12b-8k")
 DEFAULT_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 DEFAULT_NUM_CTX = 8192
+DEFAULT_NUM_GPU = 25
 DEFAULT_BATCH_SIZE = 6
+DEFAULT_MAX_BATCH_CHARS = 6000
+DEFAULT_COOLDOWN_SEC = 1.5
 
 # Mandatory Taiwan academic & chemical-engineering terminology baseline
 TAIWAN_GLOSSARY_BASELINE = """\
@@ -265,6 +270,7 @@ class OllamaClient:
         host: str = DEFAULT_HOST,
         model: str = DEFAULT_MODEL,
         num_ctx: int = DEFAULT_NUM_CTX,
+        num_gpu: Optional[int] = DEFAULT_NUM_GPU,
         temperature: float = 0.2,
         think: bool = False,
         timeout: int = 300,
@@ -274,6 +280,7 @@ class OllamaClient:
             self.host = "http://" + self.host
         self.model = model
         self.num_ctx = num_ctx
+        self.num_gpu = num_gpu
         self.temperature = temperature
         self.think = think
         self.timeout = timeout
@@ -299,7 +306,7 @@ class OllamaClient:
         available = ", ".join(models) if models else "(目前尚未下載任何模型)"
         raise RuntimeError(
             f"Ollama 找不到模型 '{target}'。\n"
-            f"請先在終端機執行：ollama pull {target}\n"
+            f"請先在終端機執行：ollama pull {target}（或依 README 建立 {target} Modelfile）\n"
             f"目前本機已安裝的模型：{available}"
         )
 
@@ -312,6 +319,12 @@ class OllamaClient:
         think: Optional[bool] = None,
         retries: int = 2,
     ) -> str:
+        options: Dict[str, Any] = {
+            "temperature": self.temperature,
+            "num_ctx": self.num_ctx,
+        }
+        if self.num_gpu is not None and self.num_gpu >= 0:
+            options["num_gpu"] = self.num_gpu
         payload: Dict[str, Any] = {
             "model": self.model,
             "stream": False,
@@ -319,10 +332,7 @@ class OllamaClient:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "options": {
-                "temperature": self.temperature,
-                "num_ctx": self.num_ctx,
-            },
+            "options": options,
         }
         if json_mode:
             payload["format"] = "json"
@@ -491,6 +501,28 @@ def assemble_markdown(
     return frontmatter + "\n".join(lines)
 
 
+def _group_batches(
+    blocks: Sequence[Dict[str, Any]],
+    max_blocks: int,
+    max_chars: int,
+) -> List[List[Dict[str, Any]]]:
+    """Group blocks enforcing both max block count and max total character budget per batch."""
+    batches: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
+    cur_chars = 0
+    for blk in blocks:
+        blk_len = len(str(blk.get("text") or ""))
+        if cur and (len(cur) >= max_blocks or (max_chars > 0 and cur_chars + blk_len > max_chars)):
+            batches.append(cur)
+            cur = []
+            cur_chars = 0
+        cur.append(blk)
+        cur_chars += blk_len
+    if cur:
+        batches.append(cur)
+    return batches
+
+
 def translate_pdf(
     pdf_path: Path,
     *,
@@ -498,6 +530,8 @@ def translate_pdf(
     suffix: str = "",
     client: OllamaClient,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    max_batch_chars: int = DEFAULT_MAX_BATCH_CHARS,
+    cooldown_sec: float = DEFAULT_COOLDOWN_SEC,
     skip_references: bool = True,
     emit_frontmatter: bool = True,
     detect_tables: bool = True,
@@ -592,26 +626,29 @@ def translate_pdf(
         if bid not in translations:
             to_translate.append(blk)
 
-    total_batches = (len(to_translate) + batch_size - 1) // batch_size
+    batches = _group_batches(to_translate, max_blocks=batch_size, max_chars=max_batch_chars)
+    total_batches = len(batches)
     log(
-        f"[Pass 2] 總區塊 {len(blocks)} 個｜待翻譯 {len(to_translate)} 個（分 {total_batches} 批，每批 {batch_size} 塊）"
+        f"[Pass 2] 總區塊 {len(blocks)} 個｜待翻譯 {len(to_translate)} 個"
+        f"（分 {total_batches} 批，每批上限 {batch_size} 塊 / {max_batch_chars} 字元）"
         + (f"｜略過參考文獻 {ref_skipped} 塊" if ref_skipped else "")
     )
 
     t_start = time.time()
-    for idx in range(0, len(to_translate), batch_size):
-        batch = to_translate[idx : idx + batch_size]
-        batch_num = idx // batch_size + 1
+    done_cnt = 0
+    for batch_num, batch in enumerate(batches, start=1):
         t_b = time.time()
         batch_res = translate_batch_pass2(client, system_prompt, batch)
         translations.update(batch_res)
         save_cache()
-        done_cnt = min(idx + len(batch), len(to_translate))
+        done_cnt += len(batch)
         elapsed = time.time() - t_b
         log(
             f"  -> 批次 {batch_num}/{total_batches} 完成"
             f"（{done_cnt}/{len(to_translate)} 塊，本批 {elapsed:.1f}s）"
         )
+        if cooldown_sec > 0 and batch_num < total_batches:
+            time.sleep(cooldown_sec)
 
     # Pass 3: Assemble & verify 100% sync tag alignment
     final_md = assemble_markdown(blocks, translations, frontmatter=frontmatter)
@@ -697,13 +734,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--batch-size",
         type=int,
         default=DEFAULT_BATCH_SIZE,
-        help=f"每批送給模型的段落數（預設：{DEFAULT_BATCH_SIZE}）",
+        help=f"每批送給模型的最大段落數（預設：{DEFAULT_BATCH_SIZE}）",
+    )
+    parser.add_argument(
+        "--max-batch-chars",
+        type=int,
+        default=DEFAULT_MAX_BATCH_CHARS,
+        help=f"單批總字元上限，避免大表格／長段撐爆 8K 上下文（預設：{DEFAULT_MAX_BATCH_CHARS}）",
     )
     parser.add_argument(
         "--num-ctx",
         type=int,
         default=DEFAULT_NUM_CTX,
-        help=f"Ollama 上下文視窗大小（預設：{DEFAULT_NUM_CTX}，適合 11–12 GB VRAM）",
+        help=f"Ollama 上下文視窗大小（預設：{DEFAULT_NUM_CTX}，RTX 2080 Ti 11 GB 安全預設）",
+    )
+    parser.add_argument(
+        "--num-gpu",
+        type=int,
+        default=DEFAULT_NUM_GPU,
+        help=f"載入至 GPU 的模型層數（預設：{DEFAULT_NUM_GPU}，專為 RTX 2080 Ti 控管顯存 < 8.5 GB；升級 16-24 GB+ 顯卡時可傳 -1 解除鎖定）",
+    )
+    parser.add_argument(
+        "--cooldown",
+        type=float,
+        default=DEFAULT_COOLDOWN_SEC,
+        help=f"批次間冷卻間隔秒數，降低長篇翻譯連續滿載黑屏風險（預設：{DEFAULT_COOLDOWN_SEC}）",
     )
     parser.add_argument(
         "--temperature",
@@ -761,6 +816,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         host=args.host,
         model=args.model,
         num_ctx=args.num_ctx,
+        num_gpu=args.num_gpu,
         temperature=args.temperature,
         think=args.think,
         timeout=args.timeout,
@@ -781,6 +837,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 suffix=args.suffix,
                 client=client,
                 batch_size=max(1, args.batch_size),
+                max_batch_chars=max(0, args.max_batch_chars),
+                cooldown_sec=max(0.0, args.cooldown),
                 skip_references=not args.translate_references,
                 emit_frontmatter=not args.no_frontmatter,
                 detect_tables=not args.no_tables,
