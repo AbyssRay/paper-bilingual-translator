@@ -157,8 +157,32 @@ def is_references_heading(text: str) -> bool:
     return bool(_REF_HEADING_RE.match(s))
 
 
+_STANDALONE_STOPWORD_RE = re.compile(
+    r"^(?:a|an|the|is|are|was|were|be|of|in|on|at|to|by|for|and|or|as|it|its|this|that|under|with|from)$",
+    re.IGNORECASE,
+)
+
+_LLM_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"由於您提供的原文僅為"
+    r"|由於您尚未提供"
+    r"|請提供完整的英文"
+    r"|請提供該段落"
+    r"|不足以構成完整的學術段落"
+    r"|無法進行精準的學術翻譯"
+    r"|无法进行精准的学术翻译"
+    r"|由于您提供的原文仅为"
+    r"|由于您尚未提供"
+    r"|请提供完整的英文"
+    r"|Please\s+provide\s+(?:the\s+)?(?:complete|full)\s+(?:English\s+)?(?:paragraph|text)"
+    r"|I\s+cannot\s+translate\s+a\s+single\s+word"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def is_passthrough_block(text: str) -> bool:
-    """Return True for pure URLs, DOIs, or symbol-only strings that need no translation."""
+    """Return True for pure URLs, DOIs, symbol-only strings, or isolated stopword fragments."""
     s = text.strip()
     if not s:
         return True
@@ -169,7 +193,18 @@ def is_passthrough_block(text: str) -> bool:
     # Pure numbers / punctuation / single symbol
     if not re.search(r"[A-Za-z]{2,}", s):
         return True
+    # Isolated stopword/article/preposition fragment (e.g. from broken PDF lines)
+    if _STANDALONE_STOPWORD_RE.fullmatch(s):
+        return True
     return False
+
+
+def is_llm_refusal(text: str) -> bool:
+    """Detect chatty LLM refusal / 'please provide full paragraph' boilerplate."""
+    s = text.strip()
+    if not s:
+        return False
+    return bool(_LLM_REFUSAL_RE.search(s))
 
 
 def _escape_percent_in_math(match: re.Match[str]) -> str:
@@ -434,6 +469,88 @@ def parse_delimited_blocks(raw_text: str, expected_ids: Sequence[str]) -> Dict[s
     return results
 
 
+SPLIT_MARKER = "<<<SPLIT>>>"
+
+
+def split_merged_translation(translated_text: str, ratio: float) -> Tuple[str, str]:
+    """
+    Split a merged cross-column/cross-page translation back into its two original blocks.
+    Prefers the explicit `<<<SPLIT>>>` marker; falls back to splitting at the nearest
+    Chinese/English punctuation boundary around `ratio` if the LLM omitted the marker.
+    """
+    text = translated_text.strip()
+    if not text:
+        return "", ""
+
+    if SPLIT_MARKER in text:
+        left, right = text.split(SPLIT_MARKER, 1)
+        left, right = left.strip(), right.strip()
+        if left and right:
+            return left, right
+
+    # Fallback: split near proportional character index on natural punctuation
+    clean = text.replace(SPLIT_MARKER, "").strip()
+    if len(clean) < 8:
+        mid = max(1, len(clean) // 2)
+        return clean[:mid].strip(), clean[mid:].strip()
+
+    target = max(1, min(len(clean) - 1, int(len(clean) * max(0.15, min(0.85, ratio)))))
+    window = max(12, int(len(clean) * 0.25))
+    lo = max(1, target - window)
+    hi = min(len(clean) - 1, target + window)
+
+    best_idx = -1
+    best_dist = 10**9
+    for idx in range(lo, hi):
+        ch = clean[idx]
+        if ch in "。！？；，、.;,":
+            dist = abs((idx + 1) - target)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = idx + 1
+
+    split_at = best_idx if best_idx > 0 else target
+    return clean[:split_at].strip(), clean[split_at:].strip()
+
+
+def _prepare_translation_units(
+    to_translate: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Merge linked cross-column/cross-page continuation pairs (`continues_to`) into
+    a single translation unit with `<<<SPLIT>>>` so the LLM translates the complete
+    sentence seamlessly, while preserving both original block IDs for split-back.
+    """
+    by_id = {blk["id"]: blk for blk in to_translate}
+    consumed: set[str] = set()
+    units: List[Dict[str, Any]] = []
+
+    for blk in to_translate:
+        bid = blk["id"]
+        if bid in consumed:
+            continue
+        next_id = blk.get("continues_to")
+        if next_id and next_id in by_id and next_id not in consumed:
+            nxt = by_id[next_id]
+            consumed.add(bid)
+            consumed.add(next_id)
+            p_txt = blk["text"].strip()
+            n_txt = nxt["text"].strip()
+            ratio = len(p_txt) / max(1, len(p_txt) + len(n_txt))
+            units.append(
+                {
+                    "id": bid,
+                    "text": f"{p_txt}\n{SPLIT_MARKER}\n{n_txt}",
+                    "_split_targets": (bid, next_id, ratio, p_txt, n_txt),
+                }
+            )
+        else:
+            consumed.add(bid)
+            units.append(blk)
+
+    return units
+
+
 def translate_batch_pass2(
     client: OllamaClient,
     system_prompt: str,
@@ -445,13 +562,20 @@ def translate_batch_pass2(
     Falls back to per-block translation for any missing IDs.
     """
     expected_ids = [blk["id"] for blk in batch]
+    has_split = any(SPLIT_MARKER in str(blk.get("text", "")) for blk in batch)
     formatted_inputs = "\n\n".join(
         f"<<<BLOCK:{blk['id']}>>>\n{blk['text']}\n<<<END>>>" for blk in batch
+    )
+    split_rule = (
+        f"- 若區塊內含有 `{SPLIT_MARKER}`（代表跨欄／跨頁斷句），請先將前後文視為完整一句通順翻譯，並在譯文對應語意斷點放回一次 `{SPLIT_MARKER}`。\n"
+        if has_split
+        else ""
     )
     user_prompt = (
         "請將以下每個 `<<<BLOCK:id>>>` 到 `<<<END>>>` 之間的英文學術段落精譯為台灣繁體中文 Markdown。\n"
         "【輸出格式要求】：\n"
         "- 必須嚴格沿用相同的 `<<<BLOCK:id>>>` 與 `<<<END>>>` 標記包裹每一段譯文，不可增減、合併或更改 id。\n"
+        f"{split_rule}"
         "- 直接輸出純 Markdown 與標準 LaTeX（例如 `$\\text{CO}_2$`），不要輸出 JSON，也不要輸出 `<!-- sync: ... -->`。\n\n"
         f"{formatted_inputs}"
     )
@@ -459,7 +583,10 @@ def translate_batch_pass2(
     results: Dict[str, str] = {}
     try:
         raw = client.chat(system_prompt, user_prompt, json_mode=False)
-        results = parse_delimited_blocks(raw, expected_ids)
+        parsed = parse_delimited_blocks(raw, expected_ids)
+        for bid, body in parsed.items():
+            if not is_llm_refusal(body):
+                results[bid] = body
     except Exception:  # noqa: BLE001
         pass
 
@@ -467,19 +594,42 @@ def translate_batch_pass2(
     missing = [blk for blk in batch if blk["id"] not in results]
     for blk in missing:
         bid = blk["id"]
+        blk_split_hint = (
+            f"若內文含 `{SPLIT_MARKER}`，請整段通順翻譯並在對應斷點保留一次 `{SPLIT_MARKER}`。\n"
+            if SPLIT_MARKER in str(blk.get("text", ""))
+            else ""
+        )
         single_prompt = (
-            "請將以下單一英文學術段落精譯為台灣繁體中文 Markdown。\n"
-            "僅輸出翻譯後的 Markdown 內容，不要加任何說明文字、標記框或 `<!-- sync -->`：\n\n"
+            "請將以下英文文字精譯為台灣繁體中文 Markdown（即使僅為短詞、標題或片段，亦請直接翻譯或保留原文）。\n"
+            f"{blk_split_hint}"
+            "僅輸出翻譯後的 Markdown 內容，不要加任何說明文字、拒答語句、標記框或 `<!-- sync -->`：\n\n"
             f"{blk['text']}"
         )
         try:
             raw_single = client.chat(system_prompt, single_prompt, json_mode=False)
             translated = polish_translation(raw_single)
-            results[bid] = translated if translated else blk["text"]
+            if translated and not is_llm_refusal(translated):
+                results[bid] = translated
+            else:
+                results[bid] = blk["text"]
         except Exception:  # noqa: BLE001
             results[bid] = blk["text"]
 
-    return results
+    # Unpack merged cross-column/cross-page units back into their two original block IDs
+    unpacked: Dict[str, str] = {}
+    for blk in batch:
+        bid = blk["id"]
+        val = results.get(bid, blk["text"])
+        split_info = blk.get("_split_targets")
+        if split_info:
+            id_a, id_b, ratio, orig_a, orig_b = split_info
+            part_a, part_b = split_merged_translation(val, ratio)
+            unpacked[id_a] = part_a or orig_a
+            unpacked[id_b] = part_b or orig_b
+        else:
+            unpacked[bid] = val
+
+    return unpacked
 
 
 def assemble_markdown(
@@ -497,6 +647,8 @@ def assemble_markdown(
         }
         lines.append(f"<!-- sync: {json.dumps(meta, ensure_ascii=False)} -->")
         body = translations.get(blk["id"], blk["text"]).strip()
+        if blk.get("is_figure_text") and not body.startswith("> **[圖內標註]**"):
+            body = f"> **[圖內標註]** {body}"
         lines.append(body)
         lines.append("")
     return frontmatter + "\n".join(lines)
@@ -536,6 +688,7 @@ def translate_pdf(
     skip_references: bool = True,
     emit_frontmatter: bool = True,
     detect_tables: bool = True,
+    skip_figure_text: bool = False,
     resume: bool = True,
     progress_cb: Optional[Callable[[str], None]] = None,
 ) -> Path:
@@ -549,10 +702,11 @@ def translate_pdf(
     cache_path = out_path.with_suffix(".ollama_cache.json")
 
     extract_blocks = load_extract_blocks_module()
-    log(f"[Step 0] 正在提取雙欄區塊與座標：{pdf_path.name}")
+    log(f"[Step 0] 正在提取區塊與座標：{pdf_path.name}")
     blocks = extract_blocks.extract_pdf_blocks(
         pdf_path,
         detect_tables=detect_tables,
+        skip_figure_text=skip_figure_text,
     )
     if not blocks:
         raise RuntimeError(f"無法從 PDF 提取任何文字區塊（可能為純掃描圖片檔）：{pdf_path}")
@@ -627,11 +781,14 @@ def translate_pdf(
         if bid not in translations:
             to_translate.append(blk)
 
-    batches = _group_batches(to_translate, max_blocks=batch_size, max_chars=max_batch_chars)
+    translation_units = _prepare_translation_units(to_translate)
+    merged_pairs = len(to_translate) - len(translation_units)
+    batches = _group_batches(translation_units, max_blocks=batch_size, max_chars=max_batch_chars)
     total_batches = len(batches)
     log(
         f"[Pass 2] 總區塊 {len(blocks)} 個｜待翻譯 {len(to_translate)} 個"
-        f"（分 {total_batches} 批，每批上限 {batch_size} 塊 / {max_batch_chars} 字元）"
+        + (f"（含 {merged_pairs} 組跨欄／跨頁合譯）" if merged_pairs else "")
+        + f"（分 {total_batches} 批，每批上限 {batch_size} 塊 / {max_batch_chars} 字元）"
         + (f"｜略過參考文獻 {ref_skipped} 塊" if ref_skipped else "")
     )
 
@@ -642,7 +799,7 @@ def translate_pdf(
         batch_res = translate_batch_pass2(client, system_prompt, batch)
         translations.update(batch_res)
         save_cache()
-        done_cnt += len(batch)
+        done_cnt += sum(2 if b.get("_split_targets") else 1 for b in batch)
         elapsed = time.time() - t_b
         log(
             f"  -> 批次 {batch_num}/{total_batches} 完成"
@@ -788,6 +945,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="停用自動表格偵測",
     )
     parser.add_argument(
+        "--skip-figure-text",
+        action="store_true",
+        help="完全略過嵌入圖片內的文字標註（預設會過濾座標軸雜訊並以 `> **[圖內標註]**` 區分翻譯）",
+    )
+    parser.add_argument(
         "--no-resume",
         action="store_true",
         help="忽略先前的斷點續傳暫存檔，強制從頭重譯",
@@ -843,6 +1005,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 skip_references=not args.translate_references,
                 emit_frontmatter=not args.no_frontmatter,
                 detect_tables=not args.no_tables,
+                skip_figure_text=args.skip_figure_text,
                 resume=not args.no_resume,
             )
         except Exception as exc:  # noqa: BLE001

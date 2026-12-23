@@ -13,7 +13,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Sequence
 
 try:
     import pymupdf as fitz  # PyMuPDF >= 1.24
@@ -23,8 +23,8 @@ except ImportError:
 
 def clean_block_text(raw_text: str) -> str:
     """Clean PDF line breaks and hyphenation while preserving paragraph text."""
-    # Rejoin words hyphenated across line breaks (ASCII hyphen or soft hyphen U+00AD)
-    text = re.sub(r"([A-Za-z])[-\u00ad]\s*\n\s*([A-Za-z])", r"\1\2", raw_text)
+    # Rejoin words hyphenated across line breaks (ASCII hyphen, soft hyphen, Unicode hyphens)
+    text = re.sub(r"([A-Za-z])[-\u00ad\u2010\u2011]\s*\n\s*([A-Za-z])", r"\1\2", raw_text)
     # Remove any remaining standalone soft hyphens
     text = text.replace("\u00ad", "")
     # Collapse internal newlines and redundant whitespace
@@ -191,6 +191,18 @@ def extract_page_tables(
     return table_blocks
 
 
+_COPYRIGHT_FOOTER_RE = re.compile(
+    r"(?:"
+    r"^\d{4}-\d{3}[\dX]\s*/\s*©"
+    r"|open\s+access\s+article\s+under\s+the\s+CC\b"
+    r"|creativecommons\.org/licenses/"
+    r"|(?:©|\(c\))\s*(?:19|20)\d{2}\s+(?:The\s+Author|Elsevier|Springer|Wiley|Taylor|ACS|RSC|IEEE|MDPI)"
+    r"|Published\s+by\s+(?:Elsevier|Springer|Wiley|Taylor|MDPI|Nature|American\s+Chemical\s+Society)"
+    r")",
+    re.IGNORECASE,
+)
+
+
 def is_header_or_footer(
     text: str,
     ny0: float,
@@ -198,11 +210,14 @@ def is_header_or_footer(
     header_margin: float,
     footer_margin: float,
 ) -> bool:
-    """Heuristically filter running headers, footers, and page numbers."""
+    """Heuristically filter running headers, footers, copyright boilerplate, and page numbers."""
     # Pure page number near top or bottom
     if (ny0 < 0.10 or ny1 > 0.90) and re.fullmatch(
         r"[-–—\s]*(?:page\s*)?\d{1,4}[-–—\s]*", text, flags=re.IGNORECASE
     ):
+        return True
+    # Publisher copyright / CC license boilerplate near bottom of page
+    if ny0 >= 0.85 and len(text) < 260 and _COPYRIGHT_FOOTER_RE.search(text):
         return True
     # Short running header at top margin
     if ny1 <= header_margin and len(text) < 140:
@@ -220,165 +235,274 @@ def is_full_width(nx0: float, nx1: float) -> bool:
     return crosses_center or width > 0.55
 
 
-def _is_two_column_page(blocks: List[Dict[str, Any]]) -> bool:
-    left_candidates = [
-        b
-        for b in blocks
-        if not b.get("force_full_width")
-        and not is_full_width(*b["bbox"][0::2])
-        and b["bbox"][2] < 0.54
-    ]
-    right_candidates = [
-        b
-        for b in blocks
-        if not b.get("force_full_width")
-        and not is_full_width(*b["bbox"][0::2])
-        and b["bbox"][0] > 0.46
-    ]
-    has_vertical_overlap = any(
-        min(l["bbox"][3], r["bbox"][3]) > max(l["bbox"][1], r["bbox"][1])
-        for l in left_candidates
-        for r in right_candidates
-    )
-    return (len(left_candidates) >= 2 and len(right_candidates) >= 2) or (
-        len(left_candidates) >= 1 and len(right_candidates) >= 1 and has_vertical_overlap
-    )
-
-
-def _is_truly_full_width(
-    blk: Dict[str, Any],
-    all_blocks: List[Dict[str, Any]],
+def _has_column_edge_between(
+    left_x1: float,
+    right_x0: float,
+    y_mid: float,
+    all_lines: List[Dict[str, Any]],
 ) -> bool:
     """
-    Determine whether a block truly spans the page width (acting as a vertical
-    band separator). Rejects right-offset wide columns (such as Elsevier's
-    Abstract beside a narrow left Keywords sidebar) so they stay intact in the
-    right column instead of interleaving line-by-line with the sidebar.
+    Detect whether the horizontal gap [left_x1, right_x0] sits on a true multi-line
+    column gutter (multiple nearby lines ending near left_x1 AND starting near right_x0).
     """
-    if blk.get("force_full_width"):
-        return True
-    nx0, ny0, nx1, ny1 = blk["bbox"]
-    if not is_full_width(nx0, nx1):
-        return False
-
-    # Any horizontally disjoint block overlapping vertically means this is NOT full-width
-    for other in all_blocks:
-        if other is blk:
+    left_aligned = 0
+    right_aligned = 0
+    for ln in all_lines:
+        ly0, ly1 = ln["bbox"][1], ln["bbox"][3]
+        ly_mid = (ly0 + ly1) / 2.0
+        if abs(ly_mid - y_mid) < 0.004 or abs(ly_mid - y_mid) > 0.25:
             continue
-        ox0, oy0, ox1, oy1 = other["bbox"]
-        v_overlap = min(ny1, oy1) - max(ny0, oy0)
-        if v_overlap > 0.002 and (ox1 <= nx0 - 0.015 or ox0 >= nx1 + 0.015):
-            return False
-
-    # Right-offset wide column (e.g. Abstract continuing below a shorter left Keywords sidebar)
-    if nx0 >= 0.28 and nx1 > 0.72:
-        for other in all_blocks:
-            if other is blk:
-                continue
-            ox0, oy0, ox1, oy1 = other["bbox"]
-            if ox1 <= nx0 - 0.015 and -0.02 <= (ny0 - oy0) <= 0.25:
-                return False
-
-    return True
+        if abs(ln["bbox"][2] - left_x1) <= 0.018:
+            left_aligned += 1
+        if abs(ln["bbox"][0] - right_x0) <= 0.018:
+            right_aligned += 1
+        if left_aligned >= 2 and right_aligned >= 2:
+            return True
+    return False
 
 
-def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def coalesce_same_line_fragments(page_lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Sort blocks on a page in reading order:
-    Full-width blocks (title, wide tables/figures) act as vertical band
-    separators. Within each band, left-column blocks come top-to-bottom,
-    followed by right-column blocks top-to-bottom. Handles both symmetric
-    two-column layouts and asymmetric sidebar+wide-column bands (e.g., Elsevier
-    ARTICLE INFO/Keywords + ABSTRACT).
+    Reassemble horizontally fragmented pieces that sit on the same baseline
+    (e.g. heavily justified Elsevier copyright lines or split inline spans)
+    without merging across true multi-line column gutters.
+    """
+    if len(page_lines) <= 1:
+        return list(page_lines)
+
+    # Sort top-to-bottom then left-to-right
+    sorted_lines = sorted(page_lines, key=lambda ln: (ln["bbox"][1], ln["bbox"][0]))
+
+    # Group lines that share a horizontal band (vertical overlap >= 55% of shorter height)
+    bands: List[List[Dict[str, Any]]] = []
+    for ln in sorted_lines:
+        ly0, ly1 = ln["bbox"][1], ln["bbox"][3]
+        lh = max(1e-5, ly1 - ly0)
+        placed = False
+        # Only need to check recent bands since sorted by y0
+        for band in reversed(bands[-8:]):
+            by0 = min(item["bbox"][1] for item in band)
+            by1 = max(item["bbox"][3] for item in band)
+            bh = max(1e-5, by1 - by0)
+            v_ov = min(ly1, by1) - max(ly0, by0)
+            if v_ov / min(lh, bh) >= 0.55:
+                band.append(ln)
+                placed = True
+                break
+        if not placed:
+            bands.append([ln])
+
+    coalesced: List[Dict[str, Any]] = []
+    for band in bands:
+        if len(band) == 1:
+            coalesced.append(band[0])
+            continue
+        band.sort(key=lambda ln: ln["bbox"][0])
+        merged_band: List[Dict[str, Any]] = [dict(band[0])]
+        for frag in band[1:]:
+            prev = merged_band[-1]
+            h_gap = frag["bbox"][0] - prev["bbox"][2]
+            font_diff = abs(frag["font_size"] - prev["font_size"])
+            in_footer_or_header = prev["bbox"][1] >= 0.85 or prev["bbox"][3] <= 0.12
+            max_gap = 0.095 if in_footer_or_header else 0.045
+
+            can_merge = False
+            if font_diff <= 1.8 and h_gap <= max_gap:
+                if h_gap <= 0.014:
+                    can_merge = True
+                else:
+                    y_mid = (prev["bbox"][1] + prev["bbox"][3]) / 2.0
+                    if not _has_column_edge_between(prev["bbox"][2], frag["bbox"][0], y_mid, sorted_lines):
+                        can_merge = True
+
+            if can_merge:
+                prev_len = max(1, len(prev["text"]))
+                frag_len = max(1, len(frag["text"]))
+                prev["text"] = f"{prev['text']} {frag['text']}".strip()
+                prev["bbox"] = [
+                    round(min(prev["bbox"][0], frag["bbox"][0]), 4),
+                    round(min(prev["bbox"][1], frag["bbox"][1]), 4),
+                    round(max(prev["bbox"][2], frag["bbox"][2]), 4),
+                    round(max(prev["bbox"][3], frag["bbox"][3]), 4),
+                ]
+                prev["font_size"] = round(
+                    (prev["font_size"] * prev_len + frag["font_size"] * frag_len) / (prev_len + frag_len),
+                    1,
+                )
+                prev["is_bold"] = prev["is_bold"] and frag["is_bold"]
+                prev["force_full_width"] = prev.get("force_full_width", False) or frag.get("force_full_width", False)
+            else:
+                merged_band.append(dict(frag))
+        coalesced.extend(merged_band)
+
+    return coalesced
+
+
+def detect_horizontal_dividers(page: Any, w: float, h: float) -> List[tuple[float, float, float]]:
+    """
+    Detect wide horizontal rules or section separator edges from vector drawings.
+    Returns list of (ny, nx0, nx1) in normalized coordinates.
+    """
+    if not hasattr(page, "get_drawings"):
+        return []
+    dividers: List[tuple[float, float, float]] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return []
+
+    for d in drawings:
+        rect = d.get("rect")
+        if rect is None:
+            continue
+        rx0, ry0, rx1, ry1 = rect.x0 / w, rect.y0 / h, rect.x1 / w, rect.y1 / h
+        rw = rx1 - rx0
+        rh = ry1 - ry0
+        if rw < 0.35:
+            continue
+        # Thin horizontal line
+        if rh <= 0.008:
+            ny = round((ry0 + ry1) / 2.0, 4)
+            if 0.05 <= ny <= 0.95:
+                dividers.append((ny, round(rx0, 4), round(rx1, 4)))
+        # Wide shaded banner/footer card box: its top edge acts as a structural band separator
+        elif rw >= 0.65 and rh >= 0.05 and d.get("fill") is not None:
+            ny_top = round(ry0, 4)
+            if 0.08 <= ny_top <= 0.92:
+                dividers.append((ny_top, round(rx0, 4), round(rx1, 4)))
+    return dividers
+
+
+def _project_and_split_x(
+    items: List[Dict[str, Any]],
+    min_gutter: float = 0.016,
+) -> List[List[Dict[str, Any]]]:
+    """Project items onto X-axis and split at vertical whitespace gutters >= min_gutter."""
+    if len(items) <= 1:
+        return [items]
+    by_x = sorted(items, key=lambda b: (b["bbox"][0], b["bbox"][2]))
+    groups: List[List[Dict[str, Any]]] = [[by_x[0]]]
+    cur_max_x = by_x[0]["bbox"][2]
+    for blk in by_x[1:]:
+        if blk["bbox"][0] - cur_max_x >= min_gutter:
+            groups.append([blk])
+            cur_max_x = blk["bbox"][2]
+        else:
+            groups[-1].append(blk)
+            if blk["bbox"][2] > cur_max_x:
+                cur_max_x = blk["bbox"][2]
+    return groups
+
+
+def _project_and_split_y(
+    items: List[Dict[str, Any]],
+    min_gap: float = 0.018,
+    dividers: Sequence[tuple[float, float, float]] = (),
+) -> List[List[Dict[str, Any]]]:
+    """Project items onto Y-axis and split at horizontal whitespace bands >= min_gap or divider rules."""
+    if len(items) <= 1:
+        return [items]
+    reg_x0 = min(b["bbox"][0] for b in items)
+    reg_x1 = max(b["bbox"][2] for b in items)
+    reg_w = max(0.05, reg_x1 - reg_x0)
+
+    # Filter dividers that span at least 55% of this region's width
+    active_divs = [
+        dy for (dy, dx0, dx1) in dividers
+        if (min(dx1, reg_x1) - max(dx0, reg_x0)) / reg_w >= 0.55
+    ]
+
+    by_y = sorted(items, key=lambda b: (b["bbox"][1], b["bbox"][3]))
+    groups: List[List[Dict[str, Any]]] = [[by_y[0]]]
+    cur_max_y = by_y[0]["bbox"][3]
+    for blk in by_y[1:]:
+        gap = blk["bbox"][1] - cur_max_y
+        has_div = gap >= 0.004 and any(cur_max_y - 0.004 <= dy <= blk["bbox"][1] + 0.004 for dy in active_divs)
+        if gap >= min_gap or has_div:
+            groups.append([blk])
+            cur_max_y = blk["bbox"][3]
+        else:
+            groups[-1].append(blk)
+            if blk["bbox"][3] > cur_max_y:
+                cur_max_y = blk["bbox"][3]
+    return groups
+
+
+def sort_blocks_xy_cut(
+    blocks: List[Dict[str, Any]],
+    dividers: Sequence[tuple[float, float, float]] = (),
+    min_x_gutter: float = 0.016,
+) -> List[Dict[str, Any]]:
+    """
+    Universal N-column reading-order segmentation using Recursive XY-Cut:
+      1. Major horizontal band breaks (wide divider rules or large whitespace >= 0.045)
+         separate structurally distinct bands (e.g. title, multi-col body, bottom cards).
+      2. Vertical projection (X-Cut) splits any number of columns (1, 2, 3, N) left-to-right,
+         including asymmetric sidebar + wide-column bands.
+      3. When full-width elements bridge across columns, progressive Y-Cut isolates them
+         so multi-column bands above/below still split cleanly.
+    Assigns each leaf column a unique `_col_id` to prevent cross-column paragraph merging.
     """
     if not blocks:
         return []
 
-    is_two_col = _is_two_column_page(blocks)
-
-    if not is_two_col:
-        ordered = sorted(blocks, key=lambda b: (round(b["bbox"][1], 3), b["bbox"][0]))
-        for blk in ordered:
-            blk["_side"] = "single"
-        return ordered
-
-    # Sort vertically first, then partition by truly full-width blocks
-    blocks_by_y = sorted(blocks, key=lambda b: (b["bbox"][1], b["bbox"][0]))
     ordered: List[Dict[str, Any]] = []
-    current_band: List[Dict[str, Any]] = []
+    col_counter = [0]
 
-    def _flush_symmetric(items: List[Dict[str, Any]]) -> None:
-        band_left: List[Dict[str, Any]] = []
-        band_right: List[Dict[str, Any]] = []
-        for b in items:
-            center_x = (b["bbox"][0] + b["bbox"][2]) / 2.0
-            if center_x < 0.5:
-                band_left.append(b)
-            else:
-                band_right.append(b)
-        band_left.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
-        band_right.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
-        for b in band_left:
-            b["_side"] = "left"
-        for b in band_right:
-            b["_side"] = "right"
-        ordered.extend(band_left)
-        ordered.extend(band_right)
-
-    def flush_band() -> None:
-        if not current_band:
+    def _recurse(items: List[Dict[str, Any]], depth: int = 0) -> None:
+        if not items:
             return
-        # Detect asymmetric sub-band (e.g., narrow left sidebar x1 <= 0.30 + wide right column crossing center x0 in [0.28, 0.45], x1 > 0.72)
-        asym_right = [
-            b
-            for b in current_band
-            if 0.28 <= b["bbox"][0] <= 0.45 and b["bbox"][2] > 0.72
-        ]
-        if asym_right:
-            split_x = min(b["bbox"][0] for b in asym_right) - 0.02
-            asym_min_y = min(b["bbox"][1] for b in asym_right) - 0.03
-            asym_max_y = max(b["bbox"][3] for b in asym_right) + 0.01
-            has_narrow_left = any(
-                b["bbox"][2] <= split_x and b["bbox"][1] <= asym_max_y and b["bbox"][3] >= asym_min_y
-                for b in current_band
-            )
-            if has_narrow_left:
-                above = [b for b in current_band if b["bbox"][3] < asym_min_y]
-                asym_items = [b for b in current_band if asym_min_y <= b["bbox"][1] <= asym_max_y and b not in above]
-                below = [b for b in current_band if b not in above and b not in asym_items]
+        if len(items) == 1 or depth >= 12:
+            cid = f"c{col_counter[0]}"
+            col_counter[0] += 1
+            leaf = sorted(items, key=lambda b: (round(b["bbox"][1], 4), b["bbox"][0]))
+            for blk in leaf:
+                blk["_col_id"] = cid
+                blk["_side"] = cid
+            ordered.extend(leaf)
+            return
 
-                if above:
-                    _flush_symmetric(above)
+        # 1. Major horizontal band separation (divider line or large vertical gap >= 0.045)
+        major_y = _project_and_split_y(items, min_gap=0.045, dividers=dividers)
+        if len(major_y) > 1:
+            for band in major_y:
+                _recurse(band, depth + 1)
+            return
 
-                a_left = [b for b in asym_items if b["bbox"][0] < split_x]
-                a_right = [b for b in asym_items if b["bbox"][0] >= split_x]
-                a_left.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
-                a_right.sort(key=lambda b: (b["bbox"][1], b["bbox"][0]))
-                for b in a_left:
-                    b["_side"] = "left"
-                for b in a_right:
-                    b["_side"] = "right"
-                ordered.extend(a_left)
-                ordered.extend(a_right)
+        # 2. Vertical projection (X-Cut) for arbitrary N columns
+        x_groups = _project_and_split_x(items, min_gutter=min_x_gutter)
+        if len(x_groups) > 1:
+            for col in x_groups:
+                _recurse(col, depth + 1)
+            return
 
-                if below:
-                    _flush_symmetric(below)
-                current_band.clear()
-                return
+        # 3. Progressive Y-Cut when a full-width element bridges columns with smaller vertical gap
+        #    Only split if at least one resulting band can actually be X-Cut further
+        #    (otherwise this region is already a single column and should stay one `_col_id`).
+        for y_thresh in (0.018, 0.010, 0.004, 0.0005):
+            y_groups = _project_and_split_y(items, min_gap=y_thresh, dividers=())
+            if len(y_groups) > 1:
+                if any(len(_project_and_split_x(g, min_gutter=min_x_gutter)) > 1 for g in y_groups):
+                    for band in y_groups:
+                        _recurse(band, depth + 1)
+                    return
 
-        _flush_symmetric(current_band)
-        current_band.clear()
+        # Leaf single column
+        cid = f"c{col_counter[0]}"
+        col_counter[0] += 1
+        leaf = sorted(items, key=lambda b: (round(b["bbox"][1], 4), b["bbox"][0]))
+        for blk in leaf:
+            blk["_col_id"] = cid
+            blk["_side"] = cid
+        ordered.extend(leaf)
 
-    for blk in blocks_by_y:
-        if _is_truly_full_width(blk, blocks_by_y):
-            flush_band()
-            blk["_side"] = "full"
-            ordered.append(blk)
-        else:
-            current_band.append(blk)
-
-    flush_band()
+    _recurse(blocks, 0)
     return ordered
+
+
+def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Backwards-compatible entry point delegating to universal Recursive XY-Cut."""
+    return sort_blocks_xy_cut(blocks)
 
 
 def get_line_style(line: Dict[str, Any]) -> Dict[str, Any]:
@@ -417,7 +541,7 @@ def join_line_texts(prev_text: str, curr_text: str) -> str:
     """Join consecutive lines of the same paragraph, rejoining end-of-line hyphenation."""
     if prev_text.endswith("\u00ad"):
         return prev_text[:-1] + curr_text
-    if re.search(r"[A-Za-z]-$", prev_text) and re.match(r"^[a-z]", curr_text):
+    if re.search(r"[A-Za-z][-\u2010\u2011]$", prev_text) and re.match(r"^[a-z]", curr_text):
         return prev_text[:-1] + curr_text
     return f"{prev_text} {curr_text}".strip()
 
@@ -452,9 +576,12 @@ _HEADING_RE = re.compile(
 _NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z]")
 _CAPTION_RE = re.compile(r"^(?:Table|Tab\.|Figure|Fig\.)\s+\d+\b", re.IGNORECASE)
 _LIST_ITEM_RE = re.compile(r"^(?:[•●▪■◦\-–*]|\d{1,3}\.)\s+")
+_SENTENCE_END_CHARS = (".", "?", "!", ":", ")", '"', "”", "’", "]")
 
 
 def _column_side(blk: Dict[str, Any]) -> str:
+    if "_col_id" in blk:
+        return blk["_col_id"]
     if "_side" in blk:
         return blk["_side"]
     nx0, _, nx1, _ = blk["bbox"]
@@ -463,13 +590,50 @@ def _column_side(blk: Dict[str, Any]) -> str:
     return "left" if ((nx0 + nx1) / 2.0) < 0.5 else "right"
 
 
+def _compute_column_stats(
+    ordered_items: List[Dict[str, Any]],
+    fallback_gap: float,
+) -> Dict[str, Dict[str, float]]:
+    """
+    Compute per-column geometric baselines (left margin, right margin, width, intra-paragraph gap)
+    so indentation and short-last-line paragraph breaks work accurately in any column layout.
+    """
+    by_col: Dict[str, List[Dict[str, Any]]] = {}
+    for item in ordered_items:
+        if item.get("is_table"):
+            continue
+        cid = _column_side(item)
+        by_col.setdefault(cid, []).append(item)
+
+    stats: Dict[str, Dict[str, float]] = {}
+    for cid, items in by_col.items():
+        x0s = sorted(it["bbox"][0] for it in items)
+        x1s = sorted(it["bbox"][2] for it in items)
+        # 15th percentile of x0 avoids indented first lines; 85th percentile of x1 avoids short last lines
+        left_x = x0s[min(len(x0s) - 1, max(0, int(len(x0s) * 0.15)))]
+        right_x = x1s[min(len(x1s) - 1, int(len(x1s) * 0.85))]
+        col_gap = estimate_typical_line_gap(items) if len(items) >= 3 else fallback_gap
+        stats[cid] = {
+            "left_x": left_x,
+            "right_x": right_x,
+            "width": max(0.05, right_x - left_x),
+            "line_gap": col_gap,
+            "line_count": float(len(items)),
+        }
+    return stats
+
+
 def should_merge_lines(
     prev: Dict[str, Any],
     curr: Dict[str, Any],
     gap_threshold: float,
+    col_stats: Optional[Dict[str, float]] = None,
+    max_block_chars: int = 1400,
 ) -> bool:
     """Decide whether `curr` line belongs to the same paragraph as `prev` block."""
     if prev.get("is_table") or curr.get("is_table"):
+        return False
+    if prev.get("is_figure_text") or curr.get("is_figure_text"):
         return False
 
     if prev["_side"] != curr["_side"]:
@@ -490,6 +654,7 @@ def should_merge_lines(
 
     c_text = curr["text"]
     p_last_text = prev["_last_text"]
+    ends_sentence = p_last_text.endswith(_SENTENCE_END_CHARS)
 
     # Never merge into or out of explicit headings or captions
     if _HEADING_RE.match(c_text) and len(c_text) < 80:
@@ -500,19 +665,38 @@ def should_merge_lines(
         curr["is_bold"] or curr["font_size"] >= prev["_last_font_size"]
     ):
         # Distinguish numbered references (contain year / comma / short author list) from section headings
-        if not re.search(r"\b(?:19|20)\d{2}\b", c_text) and p_last_text.endswith((".", "?", "!", ")", ":")):
+        if not re.search(r"\b(?:19|20)\d{2}\b", c_text) and ends_sentence:
             return False
-    if _CAPTION_RE.match(c_text) and p_last_text.endswith((".", "?", "!", ")")):
+    if _CAPTION_RE.match(c_text) and ends_sentence:
         return False
+
+    col_left_x = col_stats["left_x"] if col_stats else prev["_min_nx0"]
+    col_right_x = col_stats["right_x"] if col_stats else prev["bbox"][2]
+    col_width = col_stats["width"] if col_stats else max(0.05, col_right_x - col_left_x)
+    indent_base = min(col_left_x, prev["_min_nx0"])
 
     # Bullet / numbered list / hanging-indent reference item boundary
     if _LIST_ITEM_RE.match(c_text):
-        # Indented bullet or hanging-indent reference item
-        if abs(c_bbox[0] - prev["_first_nx0"]) > 0.012 or re.match(r"^\d{1,3}\.\s+", c_text):
+        if abs(c_bbox[0] - indent_base) > 0.010 or re.match(r"^\d{1,3}\.\s+", c_text):
             return False
 
-    # First-line paragraph indentation after sentence-ending punctuation
-    if (c_bbox[0] - prev["_first_nx0"]) > 0.012 and p_last_text.endswith((".", "?", "!", ":", ")")):
+    # First-line paragraph indentation (compared against true column left margin, not previous first line!)
+    indent_thresh = max(0.008, 0.018 * col_width)
+    if (c_bbox[0] - indent_base) > indent_thresh and ends_sentence:
+        return False
+
+    # Short last line signal (unindented paragraphs ending well before column right margin)
+    if ends_sentence and col_width >= 0.15:
+        right_shortfall = col_right_x - prev["_last_nx1"]
+        if right_shortfall > max(0.055, 0.14 * col_width):
+            # Guard against narrow centered titles or equations; ensure first word of curr would easily fit
+            first_word = c_text.split(" ", 1)[0]
+            est_char_w = max(0.004, (c_bbox[2] - c_bbox[0]) / max(1, len(c_text)))
+            if len(first_word) * est_char_w < right_shortfall * 0.85:
+                return False
+
+    # Soft readability cap: split genuinely gigantic single paragraphs at clean sentence-end lines
+    if max_block_chars > 0 and len(prev["text"]) >= max_block_chars and ends_sentence:
         return False
 
     return True
@@ -521,20 +705,33 @@ def should_merge_lines(
 def merge_ordered_lines(
     ordered_items: List[Dict[str, Any]],
     typical_gap: float,
+    max_block_chars: int = 1400,
 ) -> List[Dict[str, Any]]:
     """Merge consecutive lines into coherent paragraph blocks while preserving reading order."""
     merged: List[Dict[str, Any]] = []
+    all_col_stats = _compute_column_stats(ordered_items, typical_gap)
 
     for item in ordered_items:
         item_side = _column_side(item)
-        if item.get("is_table"):
+        if item.get("is_table") or item.get("is_figure_text"):
             merged.append(item)
             continue
 
+        cstats = all_col_stats.get(item_side)
         line_h = max(0.008, item["bbox"][3] - item["bbox"][1])
-        gap_threshold = max(typical_gap * 1.45, 0.42 * line_h)
+        if cstats and cstats.get("line_count", 0) >= 4:
+            col_gap = cstats["line_gap"]
+            gap_threshold = min(0.42 * line_h, max(col_gap * 1.6, col_gap + 0.0035))
+        else:
+            gap_threshold = max(typical_gap * 1.45, 0.36 * line_h)
 
-        if merged and should_merge_lines(merged[-1], {**item, "_side": item_side}, gap_threshold):
+        if merged and should_merge_lines(
+            merged[-1],
+            {**item, "_side": item_side},
+            gap_threshold,
+            col_stats=cstats,
+            max_block_chars=max_block_chars,
+        ):
             prev = merged[-1]
             prev["text"] = join_line_texts(prev["text"], item["text"])
             prev["bbox"] = [
@@ -543,6 +740,8 @@ def merge_ordered_lines(
                 round(max(prev["bbox"][2], item["bbox"][2]), 4),
                 round(max(prev["bbox"][3], item["bbox"][3]), 4),
             ]
+            prev["_min_nx0"] = min(prev["_min_nx0"], item["bbox"][0])
+            prev["_last_nx1"] = item["bbox"][2]
             prev["_last_ny1"] = item["bbox"][3]
             prev["_last_text"] = item["text"]
             prev["_last_font_size"] = item["font_size"]
@@ -556,6 +755,8 @@ def merge_ordered_lines(
                     "force_full_width": item.get("force_full_width", False),
                     "_side": item_side,
                     "_first_nx0": item["bbox"][0],
+                    "_min_nx0": item["bbox"][0],
+                    "_last_nx1": item["bbox"][2],
                     "_last_ny1": item["bbox"][3],
                     "_last_text": item["text"],
                     "_last_font_size": item["font_size"],
@@ -566,12 +767,219 @@ def merge_ordered_lines(
     return merged
 
 
+_FIGURE_NOISE_RE = re.compile(
+    r"^(?:"
+    r"[\d.,\-–+/%°×·=<>≤≥±()\[\]\s]+"
+    r"|[A-Za-z]\d?[.)]?"
+    r"|\([a-zA-Z0-9]{1,2}\)"
+    r"|(?:wt\.?|vol\.?|mol\.?|ppm|ppb|mg|kg|g|mL|L|min|h|s|K|°C|bar|MPa|kPa|nm|µm|mm|cm|m|eV|kJ|MJ|GW|MW|kW|Hz|a\.u\.|cps)"
+    r"(?:\s*/\s*[A-Za-z0-9°µ\-–^]+)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_figure_noise(text: str) -> bool:
+    """Return True for pure axis ticks, panel letters, or standalone units inside figures."""
+    s = text.strip()
+    if not s:
+        return True
+    if _FIGURE_NOISE_RE.fullmatch(s):
+        return True
+    # Fewer than 3 alphabetic characters (e.g. "T1", "10%", "C4")
+    if len(re.findall(r"[A-Za-z]", s)) < 3:
+        return True
+    return False
+
+
+def detect_figure_regions(
+    page: Any,
+    w: float,
+    h: float,
+    table_blocks: Sequence[Dict[str, Any]] = (),
+) -> List[List[float]]:
+    """
+    Detect non-background raster image regions (normalized bboxes) that represent
+    embedded figures/charts, excluding detected tables and tiny icons/logos.
+    """
+    regions: List[List[float]] = []
+    if not hasattr(page, "get_images") or not hasattr(page, "get_image_rects"):
+        return regions
+
+    try:
+        images = page.get_images(full=True)
+    except Exception:
+        return regions
+
+    seen_xrefs: set[int] = set()
+    for img in images:
+        xref = img[0]
+        if xref in seen_xrefs:
+            continue
+        seen_xrefs.add(xref)
+        try:
+            rects = page.get_image_rects(xref)
+        except Exception:
+            continue
+        for r in rects:
+            nx0 = round(max(0.0, min(1.0, r.x0 / w)), 4)
+            ny0 = round(max(0.0, min(1.0, r.y0 / h)), 4)
+            nx1 = round(max(0.0, min(1.0, r.x1 / w)), 4)
+            ny1 = round(max(0.0, min(1.0, r.y1 / h)), 4)
+            rw, rh = nx1 - nx0, ny1 - ny0
+            area = rw * rh
+            if rw < 0.12 or rh < 0.08 or area < 0.015 or area > 0.72:
+                continue
+            if ny0 < 0.05 and rh < 0.14:
+                continue  # Likely a top slide/report logo banner
+            bbox = [nx0, ny0, nx1, ny1]
+            if any(bbox_overlap_ratio(bbox, tb["bbox"]) >= 0.4 for tb in table_blocks):
+                continue
+            regions.append(bbox)
+
+    return regions
+
+
+def _header_fingerprint(text: str) -> str:
+    """Normalize header/footer/nav text by stripping standalone page numbers and extra whitespace."""
+    cleaned = re.sub(r"\b(?:page\s*)?\d{1,4}\b", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    return cleaned
+
+
+def deduplicate_repeated_headers_footers(
+    pages_merged: List[tuple[int, List[Dict[str, Any]]]],
+) -> List[tuple[int, List[Dict[str, Any]]]]:
+    """
+    Detect running headers, footers, or slide navigation bars repeated across pages
+    in the top (ny1 <= 0.14) or bottom (ny0 >= 0.88) margin bands.
+    Keeps the FIRST occurrence (so it gets translated once) and filters subsequent repeats.
+    """
+    total_pages = len(pages_merged)
+    if total_pages < 2:
+        return pages_merged
+
+    min_repeats = 2 if total_pages <= 3 else max(3, int(total_pages * 0.28))
+
+    # Count distinct pages per (band, fingerprint)
+    fp_pages: Dict[tuple[str, str], set[int]] = {}
+    for page_num, blks in pages_merged:
+        for blk in blks:
+            if blk.get("is_table") or blk.get("is_figure_text"):
+                continue
+            txt = blk["text"].strip()
+            if not txt or len(txt) > 180:
+                continue
+            if _HEADING_RE.match(txt) or _CAPTION_RE.match(txt):
+                continue
+            ny0, ny1 = blk["bbox"][1], blk["bbox"][3]
+            band = "top" if ny1 <= 0.14 else ("bot" if ny0 >= 0.88 else "")
+            if not band:
+                continue
+            fp = _header_fingerprint(txt)
+            if len(fp) < 3:
+                continue
+            fp_pages.setdefault((band, fp), set()).add(page_num)
+
+    repeated_keys = {k for k, pgs in fp_pages.items() if len(pgs) >= min_repeats}
+    if not repeated_keys:
+        return pages_merged
+
+    seen_first: set[tuple[str, str]] = set()
+    filtered_pages: List[tuple[int, List[Dict[str, Any]]]] = []
+    for page_num, blks in pages_merged:
+        kept: List[Dict[str, Any]] = []
+        for blk in blks:
+            ny0, ny1 = blk["bbox"][1], blk["bbox"][3]
+            band = "top" if ny1 <= 0.14 else ("bot" if ny0 >= 0.88 else "")
+            if band and not blk.get("is_table") and not blk.get("is_figure_text"):
+                key = (band, _header_fingerprint(blk["text"]))
+                if key in repeated_keys:
+                    if key in seen_first:
+                        continue  # Drop subsequent duplicate
+                    seen_first.add(key)
+            kept.append(blk)
+        filtered_pages.append((page_num, kept))
+    return filtered_pages
+
+
+_NON_BODY_SKIP_RE = re.compile(
+    r"^(?:(?:Table|Tab\.|Figure|Fig\.)\s+\d+\b|https?://|doi:|©)",
+    re.IGNORECASE,
+)
+
+
+def _is_intervening_non_body(blk: Dict[str, Any]) -> bool:
+    """Return True if a block is a caption, table, figure label, or margin footer that can sit between split halves of a sentence."""
+    if blk.get("is_table") or blk.get("is_figure_text"):
+        return True
+    txt = blk["text"].strip()
+    if _NON_BODY_SKIP_RE.match(txt):
+        return True
+    # Short bottom-margin footer (e.g. first-occurrence HQ address)
+    if blk["bbox"][1] >= 0.88 and len(txt) < 160:
+        return True
+    return False
+
+
+def link_continuation_blocks(blocks: List[Dict[str, Any]]) -> None:
+    """
+    Detect sentences split across a column break or page break while keeping
+    each block's original page and bbox intact. Marks `continues_to` / `continued_from`
+    so the translator can merge-translate them seamlessly and split back.
+    """
+    n = len(blocks)
+    for i in range(n - 1):
+        prev = blocks[i]
+        if prev.get("is_table") or prev.get("is_figure_text") or prev.get("continues_to"):
+            continue
+        p_txt = prev["text"].strip()
+        if len(p_txt) < 40:
+            continue
+        if _HEADING_RE.match(p_txt) or _CAPTION_RE.match(p_txt) or _NUMBERED_HEADING_RE.match(p_txt):
+            continue
+        # Must NOT end with strong sentence-ending punctuation
+        if p_txt.endswith((".", "?", "!", ":", '"', "”")):
+            continue
+
+        # Look ahead up to 3 positions, skipping intervening captions/tables/footers
+        for j in range(i + 1, min(n, i + 4)):
+            curr = blocks[j]
+            if _is_intervening_non_body(curr):
+                continue
+            if curr.get("continued_from"):
+                break
+            c_txt = curr["text"].strip()
+            if len(c_txt) < 20:
+                break
+            if _HEADING_RE.match(c_txt) or _CAPTION_RE.match(c_txt) or _NUMBERED_HEADING_RE.match(c_txt):
+                break
+            # Must cross a column or page boundary
+            same_page = curr["page"] == prev["page"]
+            next_page = curr["page"] == prev["page"] + 1
+            if not (same_page or next_page):
+                break
+            if same_page and curr.get("_col_id") == prev.get("_col_id"):
+                break
+            # Strong continuation signal: curr starts lowercase, OR prev ends with open comma/semicolon/paren/hyphen
+            starts_lower = bool(re.match(r"^[a-z]", c_txt))
+            open_punct = bool(re.search(r"[,;(\-\u2010\u2011]$", p_txt))
+            if starts_lower or open_punct:
+                prev["continues_to"] = curr["id"]
+                curr["continued_from"] = prev["id"]
+            break
+
+
 def extract_pdf_blocks(
     pdf_path: Path,
     header_margin: float = 0.062,
     footer_margin: float = 0.935,
     min_chars: int = 2,
     detect_tables: bool = True,
+    max_block_chars: int = 1400,
+    skip_figure_text: bool = False,
+    deduplicate_headers: bool = True,
+    link_continuations: bool = True,
 ) -> List[Dict[str, Any]]:
     """Extract normalized, reading-order text and table blocks from all pages of a PDF."""
     doc = fitz.open(str(pdf_path))
@@ -594,9 +1002,11 @@ def extract_pdf_blocks(
             full_width_tables = [
                 tb for tb in table_blocks if is_full_width(tb["bbox"][0], tb["bbox"][2])
             ]
+            dividers = detect_horizontal_dividers(page, w, h)
+            figure_regions = detect_figure_regions(page, w, h, table_blocks=table_blocks)
 
             text_dict = page.get_text("dict")
-            page_lines: List[Dict[str, Any]] = []
+            raw_lines: List[Dict[str, Any]] = []
 
             for rb in text_dict.get("blocks", []):
                 if rb.get("type", 0) != 0:  # 0 = text, 1 = image
@@ -604,7 +1014,7 @@ def extract_pdf_blocks(
                 for line in rb.get("lines", []):
                     style = get_line_style(line)
                     text = clean_block_text(style["raw_text"])
-                    if len(text) < min_chars:
+                    if not text:
                         continue
 
                     x0, y0, x1, y1 = line["bbox"]
@@ -613,9 +1023,6 @@ def extract_pdf_blocks(
                     nx1 = round(max(0.0, min(1.0, x1 / w)), 4)
                     ny1 = round(max(0.0, min(1.0, y1 / h)), 4)
                     bbox = [nx0, ny0, nx1, ny1]
-
-                    if is_header_or_footer(text, ny0, ny1, header_margin, footer_margin):
-                        continue
 
                     # Skip text lines already absorbed into a detected table
                     if any(bbox_overlap_ratio(bbox, tb["bbox"]) >= 0.4 for tb in table_blocks):
@@ -627,34 +1034,104 @@ def extract_pdf_blocks(
                         if any(0.0 <= (tb["bbox"][1] - ny1) <= 0.045 for tb in full_width_tables):
                             force_full_width = True
 
-                    line_item = {
-                        "page": page_num,
-                        "bbox": bbox,
-                        "text": text,
-                        "font_size": style["font_size"],
-                        "is_bold": style["is_bold"],
-                        "force_full_width": force_full_width,
-                    }
-                    page_lines.append(line_item)
+                    raw_lines.append(
+                        {
+                            "page": page_num,
+                            "bbox": bbox,
+                            "text": text,
+                            "font_size": style["font_size"],
+                            "is_bold": style["is_bold"],
+                            "force_full_width": force_full_width,
+                        }
+                    )
 
-            ordered_items = sort_two_column_blocks(page_lines + table_blocks)
+            # Reassemble horizontally fragmented lines (e.g. wide-spaced justified footers) BEFORE filtering
+            coalesced_lines = coalesce_same_line_fragments(raw_lines)
+            page_lines: List[Dict[str, Any]] = []
+            fig_buckets: Dict[int, List[Dict[str, Any]]] = {}
+
+            for ln in coalesced_lines:
+                if len(ln["text"]) < min_chars:
+                    continue
+                ny0, ny1 = ln["bbox"][1], ln["bbox"][3]
+                if is_header_or_footer(ln["text"], ny0, ny1, header_margin, footer_margin):
+                    continue
+
+                # Detect text lying inside an embedded figure image (never touch captions)
+                fig_idx = -1
+                if figure_regions and not _CAPTION_RE.match(ln["text"]):
+                    for fi, fbox in enumerate(figure_regions):
+                        if bbox_overlap_ratio(ln["bbox"], fbox, pad=0.002) >= 0.65:
+                            fig_idx = fi
+                            break
+                if fig_idx >= 0:
+                    if not skip_figure_text and not _is_figure_noise(ln["text"]):
+                        fig_buckets.setdefault(fig_idx, []).append(ln)
+                    continue
+
+                page_lines.append(ln)
+
+            # Consolidate meaningful in-figure labels into one clearly tagged block per figure
+            figure_text_blocks: List[Dict[str, Any]] = []
+            for fi, flines in sorted(fig_buckets.items()):
+                flines.sort(key=lambda it: (round(it["bbox"][1], 3), it["bbox"][0]))
+                joined_fig = " | ".join(it["text"] for it in flines)
+                if len(joined_fig) < min_chars:
+                    continue
+                figure_text_blocks.append(
+                    {
+                        "page": page_num,
+                        "bbox": list(figure_regions[fi]),
+                        "text": joined_fig,
+                        "font_size": flines[0]["font_size"],
+                        "is_bold": False,
+                        "is_figure_text": True,
+                    }
+                )
+
+            ordered_items = sort_blocks_xy_cut(
+                page_lines + table_blocks + figure_text_blocks,
+                dividers=dividers,
+            )
             pages_ordered.append((page_num, ordered_items))
             all_text_lines.extend(ordered_items)
 
         typical_gap = estimate_typical_line_gap(all_text_lines)
 
+        pages_merged: List[tuple[int, List[Dict[str, Any]]]] = []
         for page_num, ordered_items in pages_ordered:
-            merged_blocks = merge_ordered_lines(ordered_items, typical_gap)
+            merged_blocks = merge_ordered_lines(
+                ordered_items,
+                typical_gap,
+                max_block_chars=max_block_chars,
+            )
+            pages_merged.append((page_num, merged_blocks))
+
+        if deduplicate_headers:
+            pages_merged = deduplicate_repeated_headers_footers(pages_merged)
+
+        for page_num, merged_blocks in pages_merged:
             for idx, blk in enumerate(merged_blocks, start=1):
                 blk_id = f"p{page_num}_b{idx}"
-                all_blocks.append(
-                    {
-                        "id": blk_id,
-                        "page": page_num,
-                        "bbox": blk["bbox"],
-                        "text": blk["text"],
-                    }
-                )
+                entry: Dict[str, Any] = {
+                    "id": blk_id,
+                    "page": page_num,
+                    "bbox": blk["bbox"],
+                    "text": blk["text"],
+                    "_col_id": blk.get("_side", ""),
+                }
+                if blk.get("is_table"):
+                    entry["is_table"] = True
+                if blk.get("is_figure_text"):
+                    entry["is_figure_text"] = True
+                all_blocks.append(entry)
+
+        if link_continuations:
+            link_continuation_blocks(all_blocks)
+
+        # Strip internal-only `_col_id` before returning clean public block dicts
+        for blk in all_blocks:
+            blk.pop("_col_id", None)
     finally:
         doc.close()
 
@@ -671,7 +1148,10 @@ def format_as_markdown(blocks: List[Dict[str, Any]]) -> str:
             "bbox": blk["bbox"],
         }
         lines.append(f"<!-- sync: {json.dumps(meta, ensure_ascii=False)} -->")
-        lines.append(blk["text"])
+        body = blk["text"]
+        if blk.get("is_figure_text"):
+            body = f"> **[圖內標註]** {body}"
+        lines.append(body)
         lines.append("")
     return "\n".join(lines)
 
@@ -761,6 +1241,17 @@ def main() -> int:
         help="Disable automatic table detection and Markdown table merging",
     )
     parser.add_argument(
+        "--skip-figure-text",
+        action="store_true",
+        help="Skip all text detected inside embedded figure images instead of tagging them",
+    )
+    parser.add_argument(
+        "--max-block-chars",
+        type=int,
+        default=1400,
+        help="Soft character limit for splitting oversized single paragraphs at sentence boundaries (0 to disable; default: 1400)",
+    )
+    parser.add_argument(
         "--doi",
         default="",
         help="Optional explicit DOI to embed in YAML frontmatter (auto-detected from PDF if omitted)",
@@ -787,6 +1278,8 @@ def main() -> int:
         footer_margin=args.footer_margin,
         min_chars=args.min_chars,
         detect_tables=not args.no_tables,
+        max_block_chars=max(0, args.max_block_chars),
+        skip_figure_text=args.skip_figure_text,
     )
 
     if args.format == "json":

@@ -239,4 +239,216 @@ def test_extract_blocks_asymmetric_keywords_and_abstract(tmp_path: Path) -> None
     assert "HOOCMIMCl" in texts[abs_idx]
 
 
+def test_coalesce_and_filter_wide_justified_copyright_footer(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "justified_footer.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_textbox(
+        fitz.Rect(40, 100, 560, 200),
+        "Main body paragraph discussing catalytic pyrolysis of mixed polyolefin waste.",
+        fontsize=10,
+    )
+    # Simulate Elsevier ultra-wide justified copyright line around y = 0.91
+    words = [
+        ("0956-053X/©", 40), ("2021", 105), ("The", 132), ("Author(s).", 155),
+        ("Published", 205), ("by", 252), ("Elsevier", 272), ("Ltd.", 310),
+        ("This", 340), ("is", 368), ("an", 386), ("open", 408),
+        ("access", 438), ("article", 475), ("under", 512), ("the", 545), ("CC", 566),
+    ]
+    for w, x in words:
+        page.insert_text((x, 725), w, fontsize=7.5)
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    texts = [b["text"] for b in blocks]
+    assert any("catalytic pyrolysis" in t for t in texts)
+    # No single-word copyright fragments should survive
+    assert not any(t in {"This", "is", "an", "open", "access", "article", "under", "the"} for t in texts)
+
+
+def test_extract_blocks_three_column_slide_with_bottom_cards(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "three_col_report.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=960, height=540)
+    page.insert_text((30, 50), "Message from our President and CEO", fontsize=16)
+    page.insert_textbox(
+        fitz.Rect(30, 90, 300, 380),
+        "Column one paragraph one explains strategic resilience.\n\nColumn one paragraph two continues.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        fitz.Rect(340, 90, 620, 380),
+        "Column two paragraph one sits directly across page center.\n\nColumn two paragraph two stays intact.",
+        fontsize=10,
+    )
+    page.insert_textbox(
+        fitz.Rect(660, 90, 930, 380),
+        "Column three paragraph one finishes the main narrative.",
+        fontsize=10,
+    )
+    page.draw_line((20, 420), (940, 420), color=(0.5, 0.5, 0.5), width=1)
+    page.insert_textbox(fitz.Rect(30, 440, 300, 510), "Card 1: Corporate Strategy 2027", fontsize=9)
+    page.insert_textbox(fitz.Rect(340, 440, 620, 510), "Card 2: Message from our CFO", fontsize=9)
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    joined = "\n".join(b["text"] for b in blocks)
+    positions = [
+        joined.index("Message from our President"),
+        joined.index("Column one paragraph one"),
+        joined.index("Column one paragraph two"),
+        joined.index("Column two paragraph one"),
+        joined.index("Column two paragraph two"),
+        joined.index("Column three paragraph one"),
+        joined.index("Card 1: Corporate Strategy"),
+        joined.index("Card 2: Message from our CFO"),
+    ]
+    assert positions == sorted(positions), f"Reading order broken:\n{joined}"
+
+
+def test_extract_blocks_indented_paragraphs_do_not_merge(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "indented_paras.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    # All 3 paragraphs have indented first lines (x=54) and flush-left body lines (x=40)
+    y = 100
+    paras = [
+        [
+            (54, "During recent years, energy and carbon efficiency became"),
+            (40, "increasingly important in the circular economy transition."),
+            (40, "Recycling plays a key role (Meys et al., 2021)."),
+        ],
+        [
+            (54, "Plastics production in Europe reached 62 million tons in"),
+            (40, "2018 with packaging making up 40% of total demand."),
+        ],
+        [
+            (54, "Consequently, the demand increases for chemical recycling"),
+            (40, "technologies capable of producing virgin-grade feedstocks."),
+        ],
+    ]
+    for para in paras:
+        for x, line in para:
+            page.insert_text((x, y), line, fontsize=9.5)
+            y += 11.5
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    assert len(blocks) == 3, f"Expected 3 distinct paragraphs, got {len(blocks)}: {[b['text'] for b in blocks]}"
+    assert blocks[0]["text"].startswith("During recent years")
+    assert blocks[1]["text"].startswith("Plastics production")
+    assert blocks[2]["text"].startswith("Consequently, the demand")
+
+
+def test_deduplicate_repeated_slide_nav_header(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "slide_nav.pdf"
+    doc = fitz.open()
+    for pno in range(1, 4):
+        page = doc.new_page(width=960, height=540)
+        page.insert_text((500, 42), "SECTION 01 Corporate Value Story | SECTION 02 Governance", fontsize=9)
+        page.insert_textbox(
+            fitz.Rect(40, 120, 900, 300),
+            f"Unique body content on slide page {pno} describing strategic milestones.",
+            fontsize=11,
+        )
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    nav_blocks = [b for b in blocks if "SECTION 01" in b["text"]]
+    assert len(nav_blocks) == 1, f"Expected first-only nav header, got {len(nav_blocks)}"
+    assert nav_blocks[0]["page"] == 1
+    assert len([b for b in blocks if "Unique body content" in b["text"]]) == 3
+
+
+def test_cross_page_continuation_merge_translate_and_refusal_guard(tmp_path: Path) -> None:
+    import re
+
+    ollama_mod = _load_module(
+        "ollama_translate",
+        REPO_ROOT / "scripts" / "ollama_translate.py",
+    )
+
+    # 1. Verify LLM refusal detection and stopword passthrough
+    assert ollama_mod.is_llm_refusal("由於您提供的原文僅為單一字母「an」，內容不足以構成完整的學術段落。")
+    assert ollama_mod.is_llm_refusal("由於您尚未提供需要翻譯的英文學術段落，請提供該段落內容。")
+    assert not ollama_mod.is_llm_refusal("觸媒在低溫條件下展現優異的脫附效能。")
+    assert ollama_mod.is_passthrough_block("an")
+    assert ollama_mod.is_passthrough_block("the")
+
+    # 2. Verify fallback punctuation split when LLM omits <<<SPLIT>>>
+    left, right = ollama_mod.split_merged_translation(
+        "這是一個跨頁的完整學術句子，前半段說明了觸媒的活性表現，後半段進一步探討其在工業製程上的應用潛力。",
+        ratio=0.5,
+    )
+    assert left and right
+    assert left.endswith("，")
+
+    # 3. End-to-end cross-page continuation linking & merge-translate-split-back
+    pdf_path = tmp_path / "cross_page.pdf"
+    doc = fitz.open()
+    p1 = doc.new_page(width=612, height=792)
+    p1.insert_textbox(
+        fitz.Rect(60, 650, 540, 720),
+        "Borealis is one of the world leading providers of circular polyolefin solutions building",
+        fontsize=10,
+    )
+    p2 = doc.new_page(width=612, height=792)
+    p2.insert_textbox(
+        fitz.Rect(60, 80, 540, 150),
+        "on its commitment to safety, its people and excellence in Europe.",
+        fontsize=10,
+    )
+    doc.save(pdf_path)
+    doc.close()
+
+    extracted = extract_blocks.extract_pdf_blocks(pdf_path)
+    assert len(extracted) == 2
+    assert extracted[0].get("continues_to") == extracted[1]["id"]
+    assert extracted[1].get("continued_from") == extracted[0]["id"]
+
+    seen_merged_prompt = []
+
+    class _SplitAwareFakeClient:
+        model = "gemma4:12b"
+
+        def chat(self, system_prompt: str, user_prompt: str, *, json_mode: bool = False, **kwargs) -> str:
+            if "<<<BLOCK:" not in user_prompt:
+                return "- polyolefin → 聚烯烴"
+            chunks = []
+            for m in re.finditer(r"<<<BLOCK:([^>\s]+)>>>\n([\s\S]*?)\n<<<END>>>", user_prompt):
+                bid, text = m.group(1), m.group(2)
+                if "<<<SPLIT>>>" in text:
+                    seen_merged_prompt.append(text)
+                    tr = "Borealis 是全球領先的循環聚烯烴解決方案供應商之一，奠基於\n<<<SPLIT>>>\n其對安全、員工與卓越營運的承諾。"
+                else:
+                    tr = text
+                chunks.append(f"<<<BLOCK:{bid}>>>\n{tr}\n<<<END>>>")
+            return "\n\n".join(chunks)
+
+    out_md = ollama_mod.translate_pdf(
+        pdf_path,
+        client=_SplitAwareFakeClient(),
+        batch_size=4,
+        progress_cb=lambda _: None,
+    )
+    content = out_md.read_text(encoding="utf-8")
+    assert len(seen_merged_prompt) == 1, "Cross-page pair should have been merged for translation"
+    assert "<<<SPLIT>>>" not in content
+    assert '"id": "p1_b1"' in content and '"id": "p2_b1"' in content
+    assert "Borealis 是全球領先的循環聚烯烴解決方案供應商之一，奠基於" in content
+    assert "其對安全、員工與卓越營運的承諾。" in content
+
+    # 4. Verify figure text formatting in assemble_markdown
+    fig_md = ollama_mod.assemble_markdown(
+        [{"id": "p1_b9", "page": 1, "bbox": [0.1, 0.2, 0.5, 0.5], "text": "Pyrolysis reactor | Condenser", "is_figure_text": True}],
+        {"p1_b9": "熱裂解反應器 | 冷凝器"},
+    )
+    assert "> **[圖內標註]** 熱裂解反應器 | 冷凝器" in fig_md
+
+
+
 
