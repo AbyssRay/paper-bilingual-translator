@@ -25,7 +25,10 @@
 ├── paper-bilingual-translator/              # 軌道 A：Antigravity Agent Skill
 │   ├── SKILL.md                             # 三階段精譯工作流與 Google Drive 讀取規範
 │   └── scripts/
-│       └── extract_blocks.py                # PyMuPDF 雙欄座標提取腳本
+│       └── extract_blocks.py                # PyMuPDF 通用 N 欄（Recursive XY-Cut）座標提取腳本
+├── scripts/
+│   ├── ollama_translate.py                  # 本機 Ollama 離線精譯管線（支援跨欄／跨頁合譯與拒答防呆）
+│   └── realign_md.py                        # 舊版已翻譯 .md 免重譯重切與座標對齊工具
 ├── requirements.txt                         # Python 相依套件 (pymupdf)
 └── README.md
 ```
@@ -47,15 +50,16 @@
 
 ### 2. 軌道 A：PDF 座標提取與三階段精譯
 
-#### 步驟 1：提取雙欄文字區塊與正規化座標
+#### 步驟 1：提取文字區塊與正規化座標
 ```bash
 python3 paper-bilingual-translator/scripts/extract_blocks.py "paper.pdf" --format md -o "paper_extracted.md"
 ```
-* 自動過濾頁首、頁尾與頁碼，並還原跨行連字號（hyphenation）。
-* 偵測雙欄排版（以全寬標題、摘要、跨欄圖表分段，先左欄由上至下、再右欄由上至下），為每個段落生成 `0.0 ~ 1.0` 正規化座標標記：
+* 自動合併同行寬字距碎片、過濾頁首／版權頁尾與跨頁重複導覽列（首次出現保留翻譯、後續自動去重），並還原跨行連字號（hyphenation）。
+* 採用 **Recursive XY-Cut** 通用 N 欄切分（支援單欄、雙欄論文、非對稱 Abstract、三欄簡報與底部卡片區），並具備欄位基準縮排與短尾行偵測，為每個段落生成 `0.0 ~ 1.0` 正規化座標標記：
   ```markdown
   <!-- sync: {"id": "p1_b12", "page": 1, "bbox": [0.0631, 0.5576, 0.1683, 0.5741]} -->
   ```
+* 可選參數：`--skip-figure-text`（完全略過嵌入式圖片內文字；預設會過濾座標刻度雜訊並以 `> **[圖內標註]**` 區分呈現）、`--max-block-chars 1400`（超長單段於句末軟性切分）。
 
 #### 步驟 2：三階段學術繁中精譯（`paper-bilingual-translator` Skill）
 1. **Pass 1（全域語境與術語抽取）**：閱讀 Title、Abstract、章節標題與 Conclusions，建立英繁專有名詞對照表。
@@ -95,10 +99,26 @@ python3 paper-bilingual-translator/scripts/extract_blocks.py "paper.pdf" --forma
    # 使用 RTX 2080 Ti 實測預設參數（gemma4-12b-8k, num_ctx=4096, num_gpu=34）
    python scripts/ollama_translate.py "paper.pdf"
 
+   # 若想完全略過圖表內嵌文字標註：
+   python scripts/ollama_translate.py "paper.pdf" --skip-figure-text
+
    # 未來升級高階顯卡（16-24 GB+ VRAM）解除層數鎖定範例：
    python scripts/ollama_translate.py "./pdfs" --model gemma4:12b --num-gpu -1 --num-ctx 16384 --cooldown 0
    ```
-   * 由 Python 程式 100% 鎖定 `<!-- sync: ... -->` 座標與 YAML frontmatter、自動略過 References 區段、雙重上限分批（最多 4 塊且單批 $\le 2800$ 字元）、支援斷點續傳（`.ollama_cache.json`），並自動執行 Pass 3 KaTeX 語法修正與台灣化工／工程詞彙檢查。
+   * 由 Python 程式 100% 鎖定 `<!-- sync: ... -->` 座標與 YAML frontmatter、自動略過 References 區段、跨欄／跨頁斷句先合譯再切回原版面區塊、雙重上限分批（最多 4 塊且單批 $\le 2800$ 字元）、支援斷點續傳（`.ollama_cache.json`），並自動執行 Pass 3 KaTeX 語法修正、LLM 拒答攔截與台灣化工／工程詞彙檢查。
+
+#### 舊版已翻譯 `.md` 免重譯重切與座標對齊（`scripts/realign_md.py`）
+若你手邊已有**過去以舊版切塊器翻譯好的 `.md` 檔**（例如曾出現頁尾單字切碎／LLM 拒答，或多個段落黏成單一超大區塊），不需重新花時間或 API 費用精譯，直接執行 [`scripts/realign_md.py`](./scripts/realign_md.py) 即可在 **0 LLM 呼叫**下重新切分並對齊至新版座標：
+
+```bash
+# 另存為新檔檢視（建議先用 -o 比對）
+python3 scripts/realign_md.py "paper.pdf" "paper.md" -o "paper_realigned.md"
+
+# 直接原地覆蓋更新原本的 .md
+python3 scripts/realign_md.py "paper.pdf" "paper.md"
+```
+* **運作方式**：以新版 `extract_blocks.py` 重新計算原版 PDF 的精準段落 `bbox`，接著透過同頁座標重疊對應舊版譯文——自動清除頁尾碎片與 LLM 拒答文字、原封不動保留 1 對 1 段落，並對「1 對 N」的超大黏死段落使用**動態規劃（DP）錨點句對齊**（比對文獻引用、年份、數值單位、圖表編號與字數比例），在中文句號處精準拆回各個獨立段落。
+* 可選參數：`--no-tables`（停用表格偵測）、`--skip-figure-text`（略過圖片內文字標註）。
 
 ---
 

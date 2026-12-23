@@ -450,5 +450,53 @@ def test_cross_page_continuation_merge_translate_and_refusal_guard(tmp_path: Pat
     assert "> **[圖內標註]** 熱裂解反應器 | 冷凝器" in fig_md
 
 
+def test_realign_md_splits_oversized_and_drops_refusals(tmp_path: Path) -> None:
+    realign_mod = _load_module("realign_md", REPO_ROOT / "scripts" / "realign_md.py")
+
+    pdf_path = tmp_path / "sample_realign.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    y = 100
+    for para in [
+        [
+            (54, "Recycling plays a key role in the circular economy transition"),
+            (40, "because plastics have high energy intensity (Meys et al., 2021)."),
+        ],
+        [
+            (54, "European plastics production reached 62 million tons in 2018"),
+            (40, "with 40% coming from packaging (Plastics Europe, 2020)."),
+        ],
+    ]:
+        for x, line in para:
+            page.insert_text((x, y), line, fontsize=10)
+            y += 12
+    doc.save(pdf_path)
+    doc.close()
+
+    # Simulate an old MD where both paragraphs were glued into one giant block + a Page 1 refusal fragment
+    old_md = tmp_path / "sample_realign.md"
+    old_md.write_text(
+        '<!-- sync: {"id": "p1_b1", "page": 1, "bbox": [0.06, 0.11, 0.85, 0.20]} -->\n'
+        "回收在循環經濟中扮演關鍵角色（Meys et al., 2021）。塑膠在整個生命週期中具有高度耗能特性。"
+        "歐洲塑膠產量達到 6,200 萬噸（Plastics Europe, 2020）。其中約 40% 需求來自包裝應用。\n\n"
+        '<!-- sync: {"id": "p1_b2", "page": 1, "bbox": [0.55, 0.91, 0.58, 0.93]} -->\n'
+        "由於您提供的原文僅為單一單字「an」，內容不足以構成完整的學術段落。\n",
+        encoding="utf-8",
+    )
+
+    out_md = tmp_path / "sample_realign_fixed.md"
+    stats = realign_mod.realign_markdown(pdf_path, old_md, output_path=out_md, detect_tables=False)
+    assert stats["dropped_refusals"] == 1
+    assert stats["split_oversized_old"] == 1
+    assert stats["split_into_new"] == 2
+
+    _, realigned_blocks = realign_mod.parse_synced_markdown(out_md.read_text(encoding="utf-8"))
+    assert len(realigned_blocks) == 2
+    assert "Meys et al., 2021" in realigned_blocks[0]["text"]
+    assert "Plastics Europe, 2020" in realigned_blocks[1]["text"]
+    assert "由於您提供的原文僅為" not in out_md.read_text(encoding="utf-8")
+
+
+
 
 
