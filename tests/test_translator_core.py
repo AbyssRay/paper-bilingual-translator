@@ -606,6 +606,23 @@ def test_extract_booktabs_three_line_table(tmp_path: Path) -> None:
     assert "| C/H Ratio | - | - | 5.5-6.5 |" in md
     assert "Steam cracker feedstock" in md
 
+    # Also verify realign_md.py protects the reconstructed Markdown table from fragmented non-table old MD
+    realign_mod = _load_module("realign_md", REPO_ROOT / "scripts" / "realign_md.py")
+    old_md = tmp_path / "booktabs_old.md"
+    old_md.write_text(
+        '<!-- sync: {"id": "p1_b1", "page": 1, "bbox": [0.51, 0.08, 0.90, 0.10]} -->\n表 1. 輕油規格\n\n'
+        '<!-- sync: {"id": "p1_b2", "page": 1, "bbox": [0.52, 0.11, 0.70, 0.14]} -->\n商業級\n\n'
+        '<!-- sync: {"id": "p1_b3", "page": 1, "bbox": [0.52, 0.15, 0.70, 0.21]} -->\n最大 3\n',
+        encoding="utf-8",
+    )
+    out_md = tmp_path / "booktabs_realigned.md"
+    stats = realign_mod.realign_markdown(pdf_path, old_md, output_path=out_md, detect_tables=True)
+    assert stats["tables_preserved_structure"] == 1
+    out_text = out_md.read_text(encoding="utf-8")
+    assert "| Cl (ppm) | 3 Max | 1 Max | 5-10 Max |" in out_text
+    assert "商業級" not in out_text
+
+
 
 
 

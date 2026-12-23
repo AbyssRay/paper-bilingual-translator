@@ -223,6 +223,9 @@ def realign_markdown(
     *,
     detect_tables: bool = True,
     skip_figure_text: bool = False,
+    retranslate_tables: bool = False,
+    ollama_model: str = "",
+    ollama_host: str = "",
 ) -> Dict[str, Any]:
     """Re-segment an existing translated Markdown to match latest extract_blocks.py without re-translating."""
     extract_blocks = _load_mod("extract_blocks", EXTRACT_BLOCKS_PATH)
@@ -256,6 +259,7 @@ def realign_markdown(
         new_by_page.setdefault(int(nb["page"]), []).append(nb)
 
     translations: Dict[str, str] = {}
+    tables_to_retranslate: List[Dict[str, Any]] = []
     stats = {
         "old_blocks": len(old_blocks),
         "new_blocks": len(new_blocks),
@@ -264,6 +268,8 @@ def realign_markdown(
         "split_oversized_old": 0,
         "split_into_new": 0,
         "merged_old_into_one": 0,
+        "tables_preserved_structure": 0,
+        "tables_retranslated": 0,
         "unmatched_fallback_en": 0,
     }
 
@@ -272,12 +278,17 @@ def realign_markdown(
         if not page_old:
             for nb in page_new:
                 translations[nb["id"]] = nb["text"]
-                stats["unmatched_fallback_en"] += 1
+                if nb.get("is_table"):
+                    stats["tables_preserved_structure"] += 1
+                    tables_to_retranslate.append(nb)
+                else:
+                    stats["unmatched_fallback_en"] += 1
             continue
 
         # Map each new block to its best-overlapping old block(s)
         old_to_new: Dict[str, List[Dict[str, Any]]] = {}
         new_to_olds: Dict[str, List[Dict[str, Any]]] = {}
+        new_lookup = {nb["id"]: nb for nb in page_new}
 
         for nb in page_new:
             overlaps: List[Tuple[float, float, Dict[str, Any]]] = []
@@ -288,6 +299,22 @@ def realign_markdown(
                     overlaps.append((r_in, r_out, ob))
             if not overlaps:
                 continue
+
+            # Protect newly reconstructed Markdown tables from being overwritten by fragmented non-table text
+            if nb.get("is_table"):
+                old_tables = [t[2] for t in overlaps if "| --- |" in t[2]["text"]]
+                if old_tables:
+                    best_old_tbl = max(old_tables, key=lambda o: len(o["text"].splitlines()))
+                    if len(best_old_tbl["text"].splitlines()) >= max(3, int(len(nb["text"].splitlines()) * 0.75)):
+                        translations[nb["id"]] = best_old_tbl["text"]
+                        stats["one_to_one"] += 1
+                        continue
+                # Preserve clean newly extracted Markdown table structure instead of garbled fragments
+                translations[nb["id"]] = nb["text"]
+                stats["tables_preserved_structure"] += 1
+                tables_to_retranslate.append(nb)
+                continue
+
             # If nb is mostly contained inside one larger ob -> 1-to-N split candidate
             best_in = max(overlaps, key=lambda t: t[0])
             contained_olds = [t[2] for t in overlaps if t[1] >= 0.50]
@@ -301,6 +328,8 @@ def realign_markdown(
 
         # 1. Handle N-to-1 merges
         for nb_id, obs in new_to_olds.items():
+            if nb_id in translations:
+                continue
             joined = " ".join(o["text"] for o in obs if o["text"]).strip()
             translations[nb_id] = joined
             stats["merged_old_into_one"] += 1
@@ -308,24 +337,43 @@ def realign_markdown(
         # 2. Handle 1-to-1 and 1-to-N splits
         for ob_id, children in old_to_new.items():
             ob = old_lookup[ob_id]
-            if len(children) == 1:
-                nb = children[0]
-                if nb["id"] not in translations:
-                    translations[nb["id"]] = ob["text"]
-                    stats["one_to_one"] += 1
+            pending_children = [c for c in children if c["id"] not in translations]
+            if not pending_children:
+                continue
+            if len(pending_children) == 1:
+                nb = pending_children[0]
+                translations[nb["id"]] = ob["text"]
+                stats["one_to_one"] += 1
             else:
-                # Preserve reading order of children
-                zh_parts = align_split_chinese(ob["text"], children)
+                zh_parts = align_split_chinese(ob["text"], pending_children)
                 stats["split_oversized_old"] += 1
-                stats["split_into_new"] += len(children)
-                for nb, zh in zip(children, zh_parts):
+                stats["split_into_new"] += len(pending_children)
+                for nb, zh in zip(pending_children, zh_parts):
                     translations[nb["id"]] = zh if zh else nb["text"]
 
         # 3. Any unmatched new blocks fall back to English text
         for nb in page_new:
             if nb["id"] not in translations:
                 translations[nb["id"]] = nb["text"]
-                stats["unmatched_fallback_en"] += 1
+                if nb.get("is_table"):
+                    stats["tables_preserved_structure"] += 1
+                    tables_to_retranslate.append(nb)
+                else:
+                    stats["unmatched_fallback_en"] += 1
+
+    # Optional: re-translate ONLY newly reconstructed tables via local Ollama (zero body re-translation)
+    if retranslate_tables and tables_to_retranslate:
+        client = ollama_translate.OllamaClient(
+            host=ollama_host or ollama_translate.DEFAULT_HOST,
+            model=ollama_model or ollama_translate.DEFAULT_MODEL,
+        )
+        client.ensure_model_available()
+        sys_prompt = ollama_translate._build_pass2_system_prompt(ollama_translate.TAIWAN_GLOSSARY_BASELINE)
+        for tbl_blk in tables_to_retranslate:
+            res = ollama_translate.translate_batch_pass2(client, sys_prompt, [tbl_blk])
+            if tbl_blk["id"] in res and "| --- |" in res[tbl_blk["id"]]:
+                translations[tbl_blk["id"]] = res[tbl_blk["id"]]
+                stats["tables_retranslated"] += 1
 
     final_md = ollama_translate.assemble_markdown(
         new_blocks,
@@ -349,6 +397,13 @@ def main() -> int:
     parser.add_argument("-o", "--output", type=Path, default=None, help="Output .md path (defaults to overwriting old_md_path)")
     parser.add_argument("--no-tables", action="store_true", help="Disable table detection")
     parser.add_argument("--skip-figure-text", action="store_true", help="Skip in-figure text blocks")
+    parser.add_argument(
+        "--retranslate-tables",
+        action="store_true",
+        help="Re-translate ONLY newly reconstructed Markdown tables via local Ollama (preserves all existing body translations)",
+    )
+    parser.add_argument("--model", default="", help="Ollama model name for --retranslate-tables")
+    parser.add_argument("--host", default="", help="Ollama host URL for --retranslate-tables")
     args = parser.parse_args()
 
     stats = realign_markdown(
@@ -357,6 +412,9 @@ def main() -> int:
         output_path=args.output,
         detect_tables=not args.no_tables,
         skip_figure_text=args.skip_figure_text,
+        retranslate_tables=args.retranslate_tables,
+        ollama_model=args.model,
+        ollama_host=args.host,
     )
     print(json.dumps(stats, ensure_ascii=False, indent=2))
     return 0

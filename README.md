@@ -117,8 +117,8 @@ python3 scripts/realign_md.py "paper.pdf" "paper.md" -o "paper_realigned.md"
 # 直接原地覆蓋更新原本的 .md
 python3 scripts/realign_md.py "paper.pdf" "paper.md"
 ```
-* **運作方式**：以新版 `extract_blocks.py` 重新計算原版 PDF 的精準段落 `bbox`，接著透過同頁座標重疊對應舊版譯文——自動清除頁尾碎片與 LLM 拒答文字、原封不動保留 1 對 1 段落，並對「1 對 N」的超大黏死段落使用**動態規劃（DP）錨點句對齊**（比對文獻引用、年份、數值單位、圖表編號與字數比例），在中文句號處精準拆回各個獨立段落。
-* 可選參數：`--no-tables`（停用表格偵測）、`--skip-figure-text`（略過圖片內文字標註）。
+* **運作方式**：以新版 `extract_blocks.py` 重新計算原版 PDF 的精準段落與三線表 `bbox`，接著透過同頁座標重疊對應舊版譯文——自動清除頁尾碎片與 LLM 拒答文字、原封不動保留 1 對 1 段落、保護新版還原出的 Markdown 表格不被舊碎塊覆蓋，並對「1 對 N」的超大黏死段落使用**動態規劃（DP）錨點句對齊**（比對文獻引用、年份、數值單位、圖表編號與字數比例），在中文句號處精準拆回各個獨立段落。
+* 可選參數：`--retranslate-tables`（僅針對新版還原出且舊檔缺少表格語法的 Markdown 表格呼叫本機 Ollama 補譯，不重譯正文）、`--no-tables`（停用表格偵測）、`--skip-figure-text`（略過圖片內文字標註）。
 
 ---
 
