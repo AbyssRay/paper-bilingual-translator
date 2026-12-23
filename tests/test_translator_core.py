@@ -560,6 +560,54 @@ def test_staggered_two_column_with_figure_preserves_column_order(tmp_path: Path)
     assert pos_fig2 < pos_left_start < pos_sec2 < pos_right_start < pos_sec21, f"Wrong order:\n{joined}"
 
 
+def test_extract_booktabs_three_line_table(tmp_path: Path) -> None:
+    """Three-line (booktabs) academic table with zero vertical lines must become a single Markdown table."""
+    pdf_path = tmp_path / "booktabs_table.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=794)
+    page.insert_text((307, 72), "Table 1. Naphtha specifications", fontsize=8)
+    # Top, mid, and bottom horizontal rules (no vertical gridlines)
+    page.draw_line((307, 84), (558, 84), color=(0, 0, 0), width=0.8)
+    page.draw_line((307, 114), (558, 114), color=(0, 0, 0), width=0.5)
+    page.draw_line((307, 175), (558, 175), color=(0, 0, 0), width=0.8)
+
+    # Header (multi-line)
+    page.insert_text((370, 96), "Steam cracker", fontsize=7.5)
+    page.insert_text((370, 106), "feedstock", fontsize=7.5)
+    page.insert_text((445, 96), "Commercial", fontsize=7.5)
+    page.insert_text((445, 106), "naphtha", fontsize=7.5)
+    page.insert_text((510, 96), "Heavy", fontsize=7.5)
+    page.insert_text((510, 106), "naphtha", fontsize=7.5)
+
+    # Body rows
+    rows = [
+        (128, "Cl (ppm)", "3 Max", "1 Max", "5-10 Max"),
+        (142, "N (ppm)", "100 Max", "-", "1 Max"),
+        (156, "S (ppm)", "500 Max", "650 Max", "500-1500 Max"),
+        (170, "C/H Ratio", "-", "-", "5.5-6.5"),
+    ]
+    for y, c0, c1, c2, c3 in rows:
+        page.insert_text((310, y), c0, fontsize=7.5)
+        page.insert_text((370, y), c1, fontsize=7.5)
+        page.insert_text((445, y), c2, fontsize=7.5)
+        page.insert_text((510, y), c3, fontsize=7.5)
+
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path, detect_tables=True)
+    tbl_blocks = [b for b in blocks if b.get("is_table")]
+    assert len(tbl_blocks) == 1, f"Expected 1 booktabs table, got {len(tbl_blocks)}"
+    md = tbl_blocks[0]["text"]
+    assert "| --- | --- | --- | --- |" in md
+    assert "| Cl (ppm) | 3 Max | 1 Max | 5-10 Max |" in md
+    assert "| N (ppm) | 100 Max | - | 1 Max |" in md
+    assert "| S (ppm) | 500 Max | 650 Max | 500-1500 Max |" in md
+    assert "| C/H Ratio | - | - | 5.5-6.5 |" in md
+    assert "Steam cracker feedstock" in md
+
+
+
 
 
 

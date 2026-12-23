@@ -563,6 +563,7 @@ def translate_batch_pass2(
     """
     expected_ids = [blk["id"] for blk in batch]
     has_split = any(SPLIT_MARKER in str(blk.get("text", "")) for blk in batch)
+    has_table = any("| --- |" in str(blk.get("text", "")) for blk in batch)
     formatted_inputs = "\n\n".join(
         f"<<<BLOCK:{blk['id']}>>>\n{blk['text']}\n<<<END>>>" for blk in batch
     )
@@ -571,11 +572,17 @@ def translate_batch_pass2(
         if has_split
         else ""
     )
+    table_rule = (
+        "- 若區塊為 Markdown 表格（含 `| --- |`），必須嚴格保留原本的欄數、列數與 `|` 表格語法，僅翻譯表頭與文字說明，所有數值、單位與化學符號維持原貌。\n"
+        if has_table
+        else ""
+    )
     user_prompt = (
         "請將以下每個 `<<<BLOCK:id>>>` 到 `<<<END>>>` 之間的英文學術段落精譯為台灣繁體中文 Markdown。\n"
         "【輸出格式要求】：\n"
         "- 必須嚴格沿用相同的 `<<<BLOCK:id>>>` 與 `<<<END>>>` 標記包裹每一段譯文，不可增減、合併或更改 id。\n"
         f"{split_rule}"
+        f"{table_rule}"
         "- 直接輸出純 Markdown 與標準 LaTeX（例如 `$\\text{CO}_2$`），不要輸出 JSON，也不要輸出 `<!-- sync: ... -->`。\n\n"
         f"{formatted_inputs}"
     )

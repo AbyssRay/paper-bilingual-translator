@@ -150,44 +150,318 @@ def bbox_overlap_ratio(inner: List[float], outer: List[float], pad: float = 0.00
     return inter_area / inner_area
 
 
+def _reconstruct_booktabs_table(
+    page: Any,
+    x0: float,
+    y_top: float,
+    x1: float,
+    y_bot: float,
+    y_mid: float,
+) -> tuple[str, int]:
+    """
+    Reconstruct a three-line (booktabs) academic table with no vertical gridlines
+    into a clean GitHub-Flavored Markdown table. Returns (md_table, body_row_count).
+    """
+    rect = fitz.Rect(max(0.0, x0 - 2.0), max(0.0, y_top - 1.5), x1 + 2.0, y_bot + 1.5)
+    tdict = page.get_text("dict", clip=rect)
+
+    frags: List[Dict[str, Any]] = []
+    for blk in tdict.get("blocks", []):
+        if blk.get("type", 0) != 0:
+            continue
+        for ln in blk.get("lines", []):
+            txt = "".join(s.get("text", "") for s in ln.get("spans", []))
+            txt = clean_cell_text(txt)
+            if not txt:
+                continue
+            fx0, fy0, fx1, fy1 = ln["bbox"]
+            frags.append(
+                {
+                    "x0": fx0,
+                    "y0": fy0,
+                    "x1": fx1,
+                    "y1": fy1,
+                    "ym": (fy0 + fy1) / 2.0,
+                    "text": txt,
+                }
+            )
+
+    if len(frags) < 4:
+        return "", 0
+
+    # Coalesce same-baseline fragments separated by tiny word spacing (<= 4.5pt)
+    frags.sort(key=lambda f: (round(f["ym"], 1), f["x0"]))
+    coal: List[Dict[str, Any]] = []
+    for f in frags:
+        merged = False
+        for p in reversed(coal[-6:]):
+            if abs(f["ym"] - p["ym"]) <= 3.5 and -2.0 <= (f["x0"] - p["x1"]) <= 4.5:
+                p["text"] = f"{p['text']} {f['text']}".strip()
+                p["x1"] = max(p["x1"], f["x1"])
+                p["y0"] = min(p["y0"], f["y0"])
+                p["y1"] = max(p["y1"], f["y1"])
+                merged = True
+                break
+        if not merged:
+            coal.append(dict(f))
+
+    # Discover column X-intervals via X-projection
+    by_x = sorted(coal, key=lambda f: f["x0"])
+    cols: List[List[float]] = [[by_x[0]["x0"], by_x[0]["x1"]]]
+    for f in by_x[1:]:
+        if f["x0"] - cols[-1][1] >= 4.0:
+            cols.append([f["x0"], f["x1"]])
+        else:
+            cols[-1][1] = max(cols[-1][1], f["x1"])
+
+    num_cols = len(cols)
+    if num_cols < 2 or num_cols > 12:
+        return "", 0
+
+    def assign_col(frag: Dict[str, Any]) -> int:
+        best_c, best_ov = 0, -1e9
+        for ci, (cx0, cx1) in enumerate(cols):
+            ov = min(frag["x1"], cx1) - max(frag["x0"], cx0)
+            if ov > best_ov:
+                best_ov = ov
+                best_c = ci
+        return best_c
+
+    # Build unified header row from all fragments above y_mid
+    header = [""] * num_cols
+    hdr_frags = sorted([f for f in coal if f["ym"] < y_mid], key=lambda f: (f["y0"], f["x0"]))
+    for f in hdr_frags:
+        c = assign_col(f)
+        header[c] = f"{header[c]} {f['text']}".strip() if header[c] else f["text"]
+
+    if not any(header):
+        return "", 0
+
+    # Group body fragments below y_mid into visual rows by baseline Y
+    body_frags = sorted([f for f in coal if f["ym"] >= y_mid], key=lambda f: (f["ym"], f["x0"]))
+    row_groups: List[Dict[str, Any]] = []
+    for f in body_frags:
+        if row_groups and abs(f["ym"] - row_groups[-1]["ym"]) <= 4.5:
+            row_groups[-1]["items"].append(f)
+        else:
+            row_groups.append({"ym": f["ym"], "items": [f]})
+
+    body_rows: List[List[str]] = []
+    for rg in row_groups:
+        row = [""] * num_cols
+        for f in sorted(rg["items"], key=lambda it: it["x0"]):
+            c = assign_col(f)
+            row[c] = f"{row[c]} {f['text']}".strip() if row[c] else f["text"]
+        if not any(row):
+            continue
+        # Merge wrapped continuation rows (empty col 0, or wrapped unit/paren suffix in col 0 alone)
+        if body_rows and (
+            (row[0] == "" and body_rows[-1][0] != "")
+            or (
+                all(cell == "" for cell in row[1:])
+                and bool(re.match(r"^(?:%|\(|[a-z])", row[0]))
+            )
+        ):
+            for ci in range(num_cols):
+                if row[ci]:
+                    body_rows[-1][ci] = (
+                        f"{body_rows[-1][ci]} {row[ci]}".strip()
+                        if body_rows[-1][ci]
+                        else row[ci]
+                    )
+        else:
+            body_rows.append(row)
+
+    if len(body_rows) < 2:
+        return "", 0
+
+    md_lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join(["---"] * num_cols) + " |",
+    ]
+    for r in body_rows:
+        md_lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(md_lines), len(body_rows)
+
+
+def _extract_booktabs_tables(
+    page: Any,
+    page_num: int,
+    w: float,
+    h: float,
+) -> List[Dict[str, Any]]:
+    """Detect academic three-line (booktabs) tables from horizontal rules."""
+    if not hasattr(page, "get_drawings"):
+        return []
+    try:
+        drawings = page.get_drawings()
+    except Exception:
+        return []
+
+    raw_rules: List[tuple[float, float, float]] = []
+    for d in drawings:
+        r = d.get("rect")
+        if r is None:
+            continue
+        rw, rh = r.x1 - r.x0, r.y1 - r.y0
+        if rw >= 25.0 and rh <= 3.5:
+            raw_rules.append((r.x0, (r.y0 + r.y1) / 2.0, r.x1))
+
+    if len(raw_rules) < 3:
+        return []
+
+    # Group horizontally aligned segments at the same Y (within 2.5pt)
+    # Keep distinct columns separate if separated by > 24pt and not bridged
+    raw_rules.sort(key=lambda x: (x[1], x[0]))
+    full_rules: List[tuple[float, float, float]] = []
+    for rx0, ry, rx1 in raw_rules:
+        if (rx1 - rx0) >= 0.28 * w:
+            if full_rules and abs(ry - full_rules[-1][1]) <= 2.5 and abs(rx0 - full_rules[-1][0]) <= 15.0:
+                px0, py, px1 = full_rules[-1]
+                full_rules[-1] = (min(px0, rx0), py, max(px1, rx1))
+            else:
+                full_rules.append((rx0, ry, rx1))
+
+    if len(full_rules) < 2:
+        return []
+
+    # Pair top/bottom full-width rules with matching X span and a mid-rule strictly between them
+    booktabs: List[Dict[str, Any]] = []
+    used_y_ranges: List[tuple[float, float, float, float]] = []
+
+    for i in range(len(full_rules)):
+        tx0, ty, tx1 = full_rules[i]
+        tw = tx1 - tx0
+        # Find the furthest matching bottom rule before a large gap or next table
+        best_j = -1
+        for j in range(i + 1, len(full_rules)):
+            bx0, by, bx1 = full_rules[j]
+            if abs(bx0 - tx0) <= 0.03 * w and abs(bx1 - tx1) <= 0.03 * w:
+                span_h = by - ty
+                if 0.035 * h <= span_h <= 0.85 * h:
+                    best_j = j
+        if best_j < 0:
+            continue
+
+        bx0, by, bx1 = full_rules[best_j]
+        # Skip if already covered by an outer booktabs region
+        if any(ux0 - 8 <= tx0 and ux1 + 8 >= tx1 and uy0 - 4 <= ty and uy1 + 4 >= by for ux0, uy0, ux1, uy1 in used_y_ranges):
+            continue
+
+        # Find header separator rule (y_mid) strictly between ty + 8 and by - 14
+        mid_candidates: Dict[int, List[tuple[float, float, float]]] = {}
+        for rx0, ry, rx1 in raw_rules:
+            if ty + 8.0 <= ry <= by - 14.0 and rx0 >= tx0 - 8.0 and rx1 <= tx1 + 8.0:
+                bucket = int(round(ry / 3.0))
+                mid_candidates.setdefault(bucket, []).append((rx0, ry, rx1))
+
+        y_mid = -1.0
+        for bucket in sorted(mid_candidates.keys()):
+            segs = mid_candidates[bucket]
+            cov_x0 = min(s[0] for s in segs)
+            cov_x1 = max(s[2] for s in segs)
+            if (cov_x1 - cov_x0) >= 0.45 * tw:
+                y_mid = sum(s[1] for s in segs) / len(segs)
+                break
+
+        if y_mid < 0:
+            continue
+
+        md_table, row_cnt = _reconstruct_booktabs_table(page, min(tx0, bx0), ty, max(tx1, bx1), by, y_mid)
+        if not md_table:
+            continue
+        if page_num == 1:
+            compact_hdr = re.sub(r"\s+", "", md_table[:180]).upper()
+            if "ARTICLEINFO" in compact_hdr and "ABSTRACT" in compact_hdr:
+                continue
+
+        nx0 = round(max(0.0, min(1.0, min(tx0, bx0) / w)), 4)
+        ny0 = round(max(0.0, min(1.0, ty / h)), 4)
+        nx1 = round(max(0.0, min(1.0, max(tx1, bx1) / w)), 4)
+        ny1 = round(max(0.0, min(1.0, by / h)), 4)
+        used_y_ranges.append((min(tx0, bx0), ty, max(tx1, bx1), by))
+        booktabs.append(
+            {
+                "page": page_num,
+                "bbox": [nx0, ny0, nx1, ny1],
+                "text": md_table,
+                "is_table": True,
+                "_row_count": row_cnt,
+            }
+        )
+
+    return booktabs
+
+
 def extract_page_tables(
     page: Any,
     page_num: int,
     w: float,
     h: float,
 ) -> List[Dict[str, Any]]:
-    """Detect tables on a page and convert each into a single unified Markdown block."""
-    if not hasattr(page, "find_tables"):
-        return []
-
+    """
+    Detect tables on a page and convert each into a single unified Markdown block.
+    Combines PyMuPDF's `find_tables()` with a specialized three-line (booktabs)
+    academic table reconstructor, preferring whichever yields cleaner row fidelity.
+    """
     table_blocks: List[Dict[str, Any]] = []
-    try:
-        found = page.find_tables()
-    except Exception:
-        return []
 
-    for tbl in getattr(found, "tables", []):
-        md_table = table_to_markdown(page, tbl)
-        if not md_table:
-            continue
-        # Skip Elsevier-style page-1 "ARTICLE INFO | ABSTRACT" layout boxes misdetected as data tables
-        if page_num == 1:
-            compact_hdr = re.sub(r"\s+", "", md_table[:180]).upper()
-            if "ARTICLEINFO" in compact_hdr and "ABSTRACT" in compact_hdr:
+    if hasattr(page, "find_tables"):
+        try:
+            found = page.find_tables()
+        except Exception:
+            found = None
+
+        for tbl in getattr(found, "tables", []) if found else []:
+            md_table = table_to_markdown(page, tbl)
+            if not md_table:
                 continue
-        x0, y0, x1, y1 = tbl.bbox
-        nx0 = round(max(0.0, min(1.0, x0 / w)), 4)
-        ny0 = round(max(0.0, min(1.0, y0 / h)), 4)
-        nx1 = round(max(0.0, min(1.0, x1 / w)), 4)
-        ny1 = round(max(0.0, min(1.0, y1 / h)), 4)
-        table_blocks.append(
-            {
-                "page": page_num,
-                "bbox": [nx0, ny0, nx1, ny1],
-                "text": md_table,
-                "is_table": True,
-            }
-        )
+            # Skip Elsevier-style page-1 "ARTICLE INFO | ABSTRACT" layout boxes misdetected as data tables
+            if page_num == 1:
+                compact_hdr = re.sub(r"\s+", "", md_table[:180]).upper()
+                if "ARTICLEINFO" in compact_hdr and "ABSTRACT" in compact_hdr:
+                    continue
+            x0, y0, x1, y1 = tbl.bbox
+            nx0 = round(max(0.0, min(1.0, x0 / w)), 4)
+            ny0 = round(max(0.0, min(1.0, y0 / h)), 4)
+            nx1 = round(max(0.0, min(1.0, x1 / w)), 4)
+            ny1 = round(max(0.0, min(1.0, y1 / h)), 4)
+            body_rows = max(0, len(md_table.splitlines()) - 2)
+            table_blocks.append(
+                {
+                    "page": page_num,
+                    "bbox": [nx0, ny0, nx1, ny1],
+                    "text": md_table,
+                    "is_table": True,
+                    "_row_count": body_rows,
+                }
+            )
+
+    # Supplement / upgrade with three-line (booktabs) academic table reconstruction
+    booktabs_tables = _extract_booktabs_tables(page, page_num, w, h)
+    for bt in booktabs_tables:
+        overlapping_idx = [
+            idx
+            for idx, ft in enumerate(table_blocks)
+            if max(
+                bbox_overlap_ratio(bt["bbox"], ft["bbox"], pad=0.01),
+                bbox_overlap_ratio(ft["bbox"], bt["bbox"], pad=0.01),
+            )
+            >= 0.45
+        ]
+        if not overlapping_idx:
+            table_blocks.append(bt)
+        else:
+            # Prefer booktabs reconstruction when it recovers strictly more distinct rows
+            existing_rows = max(table_blocks[idx].get("_row_count", 0) for idx in overlapping_idx)
+            if bt.get("_row_count", 0) > existing_rows:
+                for idx in reversed(overlapping_idx):
+                    table_blocks.pop(idx)
+                table_blocks.append(bt)
+
+    for tb in table_blocks:
+        tb.pop("_row_count", None)
+
     return table_blocks
 
 
