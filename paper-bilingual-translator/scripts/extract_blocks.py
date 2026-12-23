@@ -242,100 +242,114 @@ def _has_column_edge_between(
     all_lines: List[Dict[str, Any]],
 ) -> bool:
     """
-    Detect whether the horizontal gap [left_x1, right_x0] sits on a true multi-line
-    column gutter (multiple nearby lines ending near left_x1 AND starting near right_x0).
+    Detect whether the horizontal gap [left_x1, right_x0] crosses a true multi-line
+    column gutter: multiple nearby lines lie strictly to the left of `right_x0 - 0.01`,
+    multiple nearby lines start near `right_x0`, and no nearby body line crosses that gutter.
     """
-    left_aligned = 0
+    left_side = 0
     right_aligned = 0
+    gutter_x = right_x0 - 0.008
     for ln in all_lines:
         ly0, ly1 = ln["bbox"][1], ln["bbox"][3]
         ly_mid = (ly0 + ly1) / 2.0
-        if abs(ly_mid - y_mid) < 0.004 or abs(ly_mid - y_mid) > 0.25:
+        if abs(ly_mid - y_mid) < 0.004 or abs(ly_mid - y_mid) > 0.30:
             continue
-        if abs(ln["bbox"][2] - left_x1) <= 0.018:
-            left_aligned += 1
+        # A line crossing right through the candidate gutter means it's not a column split
+        if ln["bbox"][0] < left_x1 - 0.01 and ln["bbox"][2] > right_x0 + 0.01:
+            return False
+        if ln["bbox"][2] <= gutter_x:
+            left_side += 1
         if abs(ln["bbox"][0] - right_x0) <= 0.018:
             right_aligned += 1
-        if left_aligned >= 2 and right_aligned >= 2:
+        if left_side >= 2 and right_aligned >= 2:
             return True
     return False
 
 
 def coalesce_same_line_fragments(page_lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Reassemble horizontally fragmented pieces that sit on the same baseline
+    Reassemble horizontally fragmented pieces that sit on the exact same baseline
     (e.g. heavily justified Elsevier copyright lines or split inline spans)
-    without merging across true multi-line column gutters.
+    without chaining vertically staggered lines or merging across column gutters.
     """
     if len(page_lines) <= 1:
         return list(page_lines)
 
     # Sort top-to-bottom then left-to-right
     sorted_lines = sorted(page_lines, key=lambda ln: (ln["bbox"][1], ln["bbox"][0]))
+    merged: List[Dict[str, Any]] = []
 
-    # Group lines that share a horizontal band (vertical overlap >= 55% of shorter height)
-    bands: List[List[Dict[str, Any]]] = []
     for ln in sorted_lines:
         ly0, ly1 = ln["bbox"][1], ln["bbox"][3]
         lh = max(1e-5, ly1 - ly0)
-        placed = False
-        # Only need to check recent bands since sorted by y0
-        for band in reversed(bands[-8:]):
-            by0 = min(item["bbox"][1] for item in band)
-            by1 = max(item["bbox"][3] for item in band)
-            bh = max(1e-5, by1 - by0)
-            v_ov = min(ly1, by1) - max(ly0, by0)
-            if v_ov / min(lh, bh) >= 0.55:
-                band.append(ln)
-                placed = True
-                break
-        if not placed:
-            bands.append([ln])
+        ly_mid = (ly0 + ly1) / 2.0
 
-    coalesced: List[Dict[str, Any]] = []
-    for band in bands:
-        if len(band) == 1:
-            coalesced.append(band[0])
-            continue
-        band.sort(key=lambda ln: ln["bbox"][0])
-        merged_band: List[Dict[str, Any]] = [dict(band[0])]
-        for frag in band[1:]:
-            prev = merged_band[-1]
-            h_gap = frag["bbox"][0] - prev["bbox"][2]
-            font_diff = abs(frag["font_size"] - prev["font_size"])
-            in_footer_or_header = prev["bbox"][1] >= 0.85 or prev["bbox"][3] <= 0.12
-            max_gap = 0.095 if in_footer_or_header else 0.045
+        # Search recent merged lines for an exact same-baseline left neighbor
+        target_prev: Optional[Dict[str, Any]] = None
+        best_h_gap = 1e9
+        for prev in reversed(merged[-12:]):
+            py0, py1 = prev["bbox"][1], prev["bbox"][3]
+            ph = max(1e-5, py1 - py0)
+            py_mid = (py0 + py1) / 2.0
 
-            can_merge = False
-            if font_diff <= 1.8 and h_gap <= max_gap:
-                if h_gap <= 0.014:
-                    can_merge = True
-                else:
-                    y_mid = (prev["bbox"][1] + prev["bbox"][3]) / 2.0
-                    if not _has_column_edge_between(prev["bbox"][2], frag["bbox"][0], y_mid, sorted_lines):
-                        can_merge = True
+            # Strict same-baseline check (prevents chaining vertically staggered columns)
+            if abs(ly_mid - py_mid) > 0.35 * min(lh, ph):
+                continue
+            v_ov = min(ly1, py1) - max(ly0, py0)
+            if v_ov / min(lh, ph) < 0.65:
+                continue
 
-            if can_merge:
-                prev_len = max(1, len(prev["text"]))
-                frag_len = max(1, len(frag["text"]))
-                prev["text"] = f"{prev['text']} {frag['text']}".strip()
-                prev["bbox"] = [
-                    round(min(prev["bbox"][0], frag["bbox"][0]), 4),
-                    round(min(prev["bbox"][1], frag["bbox"][1]), 4),
-                    round(max(prev["bbox"][2], frag["bbox"][2]), 4),
-                    round(max(prev["bbox"][3], frag["bbox"][3]), 4),
-                ]
-                prev["font_size"] = round(
-                    (prev["font_size"] * prev_len + frag["font_size"] * frag_len) / (prev_len + frag_len),
-                    1,
-                )
-                prev["is_bold"] = prev["is_bold"] and frag["is_bold"]
-                prev["force_full_width"] = prev.get("force_full_width", False) or frag.get("force_full_width", False)
-            else:
-                merged_band.append(dict(frag))
-        coalesced.extend(merged_band)
+            # Must be horizontally to the right (never merge vertically stacked lines!)
+            h_gap = ln["bbox"][0] - prev["bbox"][2]
+            if h_gap < -0.004:
+                continue
 
-    return coalesced
+            font_diff = abs(ln["font_size"] - prev["font_size"])
+            if font_diff > 1.8:
+                continue
+
+            # Wider gap tolerance only in bottom copyright/footer zone (y >= 0.90) or top header (y <= 0.08)
+            in_extreme_margin = py0 >= 0.90 or py1 <= 0.08
+            max_gap = 0.095 if in_extreme_margin else 0.040
+            if h_gap > max_gap:
+                continue
+
+            if h_gap > 0.014:
+                # Never merge across bold/non-bold boundary with wide gap (e.g. left heading + right body)
+                if prev["is_bold"] != ln["is_bold"]:
+                    continue
+                # Never merge two wide column-body lines across a wide gap
+                prev_w = prev["bbox"][2] - prev["bbox"][0]
+                ln_w = ln["bbox"][2] - ln["bbox"][0]
+                if not in_extreme_margin and (prev_w > 0.25 and ln_w > 0.25):
+                    continue
+                if _has_column_edge_between(prev["bbox"][2], ln["bbox"][0], py_mid, sorted_lines):
+                    continue
+
+            if h_gap < best_h_gap:
+                best_h_gap = h_gap
+                target_prev = prev
+
+        if target_prev is not None:
+            prev_len = max(1, len(target_prev["text"]))
+            frag_len = max(1, len(ln["text"]))
+            target_prev["text"] = f"{target_prev['text']} {ln['text']}".strip()
+            target_prev["bbox"] = [
+                round(min(target_prev["bbox"][0], ln["bbox"][0]), 4),
+                round(min(target_prev["bbox"][1], ln["bbox"][1]), 4),
+                round(max(target_prev["bbox"][2], ln["bbox"][2]), 4),
+                round(max(target_prev["bbox"][3], ln["bbox"][3]), 4),
+            ]
+            target_prev["font_size"] = round(
+                (target_prev["font_size"] * prev_len + ln["font_size"] * frag_len) / (prev_len + frag_len),
+                1,
+            )
+            target_prev["is_bold"] = target_prev["is_bold"] and ln["is_bold"]
+            target_prev["force_full_width"] = target_prev.get("force_full_width", False) or ln.get("force_full_width", False)
+        else:
+            merged.append(dict(ln))
+
+    return merged
 
 
 def detect_horizontal_dividers(page: Any, w: float, h: float) -> List[tuple[float, float, float]]:
@@ -476,9 +490,48 @@ def sort_blocks_xy_cut(
                 _recurse(col, depth + 1)
             return
 
-        # 3. Progressive Y-Cut when a full-width element bridges columns with smaller vertical gap
-        #    Only split if at least one resulting band can actually be X-Cut further
-        #    (otherwise this region is already a single column and should stay one `_col_id`).
+        # 3. Isolate full-width bridging elements (e.g., wide Fig./Table caption or title spanning
+        #    above/below a multi-column region where one column has an embedded figure image).
+        #    Only treat an item as a bridge if no horizontally disjoint item overlaps it vertically
+        #    and removing bridges exposes >= 2 columns via X-Cut.
+        reg_x0 = min(b["bbox"][0] for b in items)
+        reg_x1 = max(b["bbox"][2] for b in items)
+        reg_w = max(0.05, reg_x1 - reg_x0)
+        bridges: List[Dict[str, Any]] = []
+        for b in items:
+            bw = b["bbox"][2] - b["bbox"][0]
+            if not (b.get("force_full_width") or bw >= 0.58 * reg_w):
+                continue
+            bx0, by0, bx1, by1 = b["bbox"]
+            has_side_neighbor = any(
+                other is not b
+                and (min(by1, other["bbox"][3]) - max(by0, other["bbox"][1])) > 0.002
+                and (other["bbox"][2] <= bx0 - 0.012 or other["bbox"][0] >= bx1 + 0.012)
+                for other in items
+            )
+            if not has_side_neighbor:
+                bridges.append(b)
+
+        if bridges and len(bridges) < len(items):
+            bridge_ids = {id(b) for b in bridges}
+            non_bridges = [b for b in items if id(b) not in bridge_ids]
+            if len(_project_and_split_x(non_bridges, min_gutter=min_x_gutter)) > 1:
+                by_y = sorted(items, key=lambda b: (b["bbox"][1], b["bbox"][0]))
+                cur_band: List[Dict[str, Any]] = []
+                for blk in by_y:
+                    if id(blk) in bridge_ids:
+                        if cur_band:
+                            _recurse(cur_band, depth + 1)
+                            cur_band = []
+                        _recurse([blk], depth + 1)
+                    else:
+                        cur_band.append(blk)
+                if cur_band:
+                    _recurse(cur_band, depth + 1)
+                return
+
+        # 4. Progressive Y-Cut fallback (e.g., asymmetric sidebar+Abstract band directly above
+        #    symmetric 2-column body with no shared full-height X-gutter).
         for y_thresh in (0.018, 0.010, 0.004, 0.0005):
             y_groups = _project_and_split_y(items, min_gap=y_thresh, dividers=())
             if len(y_groups) > 1:

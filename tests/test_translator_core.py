@@ -497,6 +497,70 @@ def test_realign_md_splits_oversized_and_drops_refusals(tmp_path: Path) -> None:
     assert "由於您提供的原文僅為" not in out_md.read_text(encoding="utf-8")
 
 
+def test_staggered_two_column_with_figure_preserves_column_order(tmp_path: Path) -> None:
+    """
+    Regression test for Elsevier Page 3 layout:
+    - Full-width Fig. 2 caption at y ~ 0.30
+    - Left column has a tall figure (y ~ 0.34-0.58) with text only below y ~ 0.59 down to y ~ 0.93
+    - Right column has text from y ~ 0.33 down to y ~ 0.93, staggered vertically by half a line height
+    Left column must come completely before right column, and staggered lines must never chain/merge.
+    """
+    pdf_path = tmp_path / "staggered_fig_page.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=794)
+    # Full-width caption
+    page.insert_text((65, 245), "Fig. 2. Schematic overview of domestic waste recycling schemes and thermochemical recycling.", fontsize=8)
+    # Left column (below an empty figure gap y=260..465)
+    page.insert_text((38, 480), "Fig. 3. Schematic overview of a GC x GC setup.", fontsize=8)
+    left_lines = [
+        (510, "plastic waste pyrolysis oils are discussed with emphasis on"),
+        (522, "trace amounts of nitrogen, sulfur, oxygen and halogens."),
+        (555, "In scientific literature, little systematic information is available."),
+        (600, "The presented study provides a strong benchmark foundation."),
+        (650, "2. State-of-the-art molecular characterization techniques"),
+        (670, "Plastic waste pyrolysis oils as steam cracking feedstocks will"),
+        (682, "be evaluated based on their chemical composition in light of"),
+        (694, "potentially harmful compounds that put stable operation"),
+    ]
+    for y, txt in left_lines:
+        page.insert_text((38, y), txt, fontsize=8)
+    # Right column starting high up at y=268 and continuing down (staggered near bottom y=655..699)
+    right_lines = [
+        (268, "of industrial crackers at risk. Determining trace elements is"),
+        (280, "challenging and requires sophisticated analytical techniques."),
+        (310, "The most flexible analytical tool is gas chromatography (GC)."),
+        (340, "All GC techniques separate compounds before selective detection."),
+        (370, "2.1. Capillary gas chromatography coupled to detectors"),
+        (400, "The most frequently used GC method is one-dimensional GC."),
+        (430, "However peak capacity is limited for complex pyrolysis oils."),
+        (460, "Comprehensive GC x GC provides much higher separation power."),
+        (510, "Two columns with independent separation mechanisms are used."),
+        (560, "No information gained in the first column is lost downstream."),
+        (610, "The first column uses a non-polar stationary phase."),
+        (655, "Both columns may be placed in a single heated oven."),
+        (666, "For the comprehensive analysis of plastic waste pyrolysis oils"),
+        (677, "which often contain high amounts of large hydrocarbons,"),
+        (688, "high temperature chromatographic columns are required."),
+    ]
+    for y, txt in right_lines:
+        page.insert_text((306, y), txt, fontsize=8)
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path, detect_tables=False)
+    joined = "\n".join(b["text"] for b in blocks)
+    # No cross-column line corruption
+    assert not any("2. State-of-the-art" in b["text"] and "heated oven" in b["text"] for b in blocks)
+    # Exact reading order: Fig. 2 -> Left column -> Right column
+    pos_fig2 = joined.index("Fig. 2.")
+    pos_left_start = joined.index("plastic waste pyrolysis oils are discussed")
+    pos_sec2 = joined.index("2. State-of-the-art")
+    pos_right_start = joined.index("of industrial crackers at risk")
+    pos_sec21 = joined.index("2.1. Capillary gas chromatography")
+    assert pos_fig2 < pos_left_start < pos_sec2 < pos_right_start < pos_sec21, f"Wrong order:\n{joined}"
+
+
+
 
 
 
