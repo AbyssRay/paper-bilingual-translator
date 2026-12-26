@@ -623,6 +623,67 @@ def test_extract_booktabs_three_line_table(tmp_path: Path) -> None:
     assert "商業級" not in out_text
 
 
+def test_single_column_book_page_no_line_shattering(tmp_path: Path) -> None:
+    """
+    Regression test for single-column book chapters with:
+      - a right-aligned running header (non-overlapping vertically with body short last lines)
+      - trailing superscript citation numbers after periods (e.g. 'efficiency. 2,3')
+      - body paragraphs starting with 'Figure 10.1 is a schematic...'
+      - hanging-indent list items '(a)', '(b)'
+    Ensures XY-Cut never shatters single-column paragraphs line-by-line.
+    """
+    pdf_path = tmp_path / "book_chapter.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+
+    # Right-aligned running header near top (y ~ 0.068)
+    page.insert_text((420, 56), "10.1 Introduction", fontsize=9)
+
+    # Paragraph 1: 3 full-width lines + short last line ending with superscript citation
+    y = 95
+    p1_lines = [
+        "The adsorbent selectively removes impurities at high feed pressure to produce high-purity",
+        "hydrogen product gas in a packed column containing zeolites and activated carbon layers",
+        "operating under a cyclic steady state with continuous adsorption and desorption steps",
+        "and to optimize the overall separation efficiency. 2,3",
+    ]
+    for ln in p1_lines:
+        page.insert_text((75, y), ln, fontsize=10)
+        y += 14
+
+    # Paragraph 2: indented first line starting with 'Figure 10.1 is...'
+    page.insert_text((100, y), "Figure 10.1 is a schematic box diagram for the most commonly used steam", fontsize=10)
+    y += 14
+    page.insert_text((75, y), "methane reforming and water-gas shift route for industrial hydrogen production.", fontsize=10)
+    y += 20
+
+    # Hanging-indent list items (a) and (b)
+    page.insert_text((95, y), "(a)", fontsize=10)
+    page.insert_text((130, y), "Cocurrent depressurization reduces column pressure and recovers high-purity", fontsize=10)
+    y += 14
+    page.insert_text((130, y), "hydrogen gas that is stored in a dedicated equalization vessel.", fontsize=10)
+    y += 16
+    page.insert_text((95, y), "(b)", fontsize=10)
+    page.insert_text((130, y), "Countercurrent purge removes strongly adsorbed impurities at low pressure.", fontsize=10)
+
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    body_blocks = [b for b in blocks if "10.1 Introduction" not in b["text"]]
+
+    # Should produce exactly 4 coherent blocks: Para 1, Para 2 (Figure 10.1...), item (a), item (b)
+    assert len(body_blocks) == 4, f"Expected 4 coherent blocks, got {len(body_blocks)}: {[b['text'][:40] for b in body_blocks]}"
+    assert "The adsorbent selectively" in body_blocks[0]["text"]
+    assert "separation efficiency. 2,3" in body_blocks[0]["text"]
+    assert "Figure 10.1 is a schematic" in body_blocks[1]["text"]
+    assert "industrial hydrogen production." in body_blocks[1]["text"]
+    assert body_blocks[2]["text"].startswith("(a) Cocurrent depressurization")
+    assert "equalization vessel." in body_blocks[2]["text"]
+    assert body_blocks[3]["text"].startswith("(b) Countercurrent purge")
+
+
+
 
 
 

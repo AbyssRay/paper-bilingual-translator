@@ -549,8 +549,11 @@ def coalesce_same_line_fragments(page_lines: List[Dict[str, Any]]) -> List[Dict[
     if len(page_lines) <= 1:
         return list(page_lines)
 
-    # Sort top-to-bottom then left-to-right
-    sorted_lines = sorted(page_lines, key=lambda ln: (ln["bbox"][1], ln["bbox"][0]))
+    # Sort top-to-bottom (bucketing same-baseline fragments within ~0.004 height) then left-to-right
+    sorted_lines = sorted(
+        page_lines,
+        key=lambda ln: (round(((ln["bbox"][1] + ln["bbox"][3]) / 2.0) / 0.004), ln["bbox"][0]),
+    )
     merged: List[Dict[str, Any]] = []
 
     for ln in sorted_lines:
@@ -582,18 +585,25 @@ def coalesce_same_line_fragments(page_lines: List[Dict[str, Any]]) -> List[Dict[
             if font_diff > 1.8:
                 continue
 
+            # Allow short hanging-indent list markers like "(a)", "(c)", "1.", "•" to coalesce with their body line
+            prev_w = prev["bbox"][2] - prev["bbox"][0]
+            is_list_marker = (
+                prev_w <= 0.065
+                and len(prev["text"]) <= 8
+                and bool(re.fullmatch(r"(?:\(?[a-zA-Z0-9ivxIVX]{1,4}[.)]|[•●▪■◦\-–*])", prev["text"].strip()))
+            )
+
             # Wider gap tolerance only in bottom copyright/footer zone (y >= 0.90) or top header (y <= 0.08)
             in_extreme_margin = py0 >= 0.90 or py1 <= 0.08
-            max_gap = 0.095 if in_extreme_margin else 0.040
+            max_gap = 0.095 if in_extreme_margin else (0.055 if is_list_marker else 0.040)
             if h_gap > max_gap:
                 continue
 
-            if h_gap > 0.014:
+            if h_gap > 0.014 and not is_list_marker:
                 # Never merge across bold/non-bold boundary with wide gap (e.g. left heading + right body)
                 if prev["is_bold"] != ln["is_bold"]:
                     continue
                 # Never merge two wide column-body lines across a wide gap
-                prev_w = prev["bbox"][2] - prev["bbox"][0]
                 ln_w = ln["bbox"][2] - ln["bbox"][0]
                 if not in_extreme_margin and (prev_w > 0.25 and ln_w > 0.25):
                     continue
@@ -716,6 +726,47 @@ def _project_and_split_y(
     return groups
 
 
+def _has_vertical_overlap_across_groups(x_groups: List[List[Dict[str, Any]]]) -> bool:
+    """Return True if at least two X-projection groups share overlapping Y-spans (true side-by-side columns)."""
+    if len(x_groups) < 2:
+        return False
+    spans = [
+        (min(b["bbox"][1] for b in g), max(b["bbox"][3] for b in g))
+        for g in x_groups
+    ]
+    for i in range(len(spans)):
+        for j in range(i + 1, len(spans)):
+            if min(spans[i][1], spans[j][1]) - max(spans[i][0], spans[j][0]) > 0.002:
+                return True
+    return False
+
+
+def _coalesce_single_column_bands(
+    y_groups: List[List[Dict[str, Any]]],
+    min_x_gutter: float,
+) -> List[List[Dict[str, Any]]]:
+    """
+    Merge consecutive single-column Y-bands back together so isolating one
+    multi-column band never shatters adjacent single-column paragraphs into
+    separate `_col_id`s.
+    """
+    coalesced: List[List[Dict[str, Any]]] = []
+    pending_single: List[Dict[str, Any]] = []
+    for g in y_groups:
+        x_grps = _project_and_split_x(g, min_gutter=min_x_gutter)
+        is_multi = _has_vertical_overlap_across_groups(x_grps)
+        if is_multi:
+            if pending_single:
+                coalesced.append(pending_single)
+                pending_single = []
+            coalesced.append(g)
+        else:
+            pending_single.extend(g)
+    if pending_single:
+        coalesced.append(pending_single)
+    return coalesced
+
+
 def sort_blocks_xy_cut(
     blocks: List[Dict[str, Any]],
     dividers: Sequence[tuple[float, float, float]] = (),
@@ -757,17 +808,18 @@ def sort_blocks_xy_cut(
                 _recurse(band, depth + 1)
             return
 
-        # 2. Vertical projection (X-Cut) for arbitrary N columns
+        # 2. Vertical projection (X-Cut) for arbitrary N columns (must overlap vertically)
         x_groups = _project_and_split_x(items, min_gutter=min_x_gutter)
-        if len(x_groups) > 1:
+        if _has_vertical_overlap_across_groups(x_groups):
             for col in x_groups:
                 _recurse(col, depth + 1)
             return
 
         # 3. Isolate full-width bridging elements (e.g., wide Fig./Table caption or title spanning
         #    above/below a multi-column region where one column has an embedded figure image).
-        #    Only treat an item as a bridge if no horizontally disjoint item overlaps it vertically
-        #    and removing bridges exposes >= 2 columns via X-Cut.
+        #    Only trigger when at least one contiguous non-bridge band actually contains true
+        #    side-by-side columns, and keep consecutive bridge lines grouped together so single-
+        #    column paragraphs above/below bridges are never shattered line-by-line.
         reg_x0 = min(b["bbox"][0] for b in items)
         reg_x1 = max(b["bbox"][2] for b in items)
         reg_w = max(0.05, reg_x1 - reg_x0)
@@ -788,31 +840,53 @@ def sort_blocks_xy_cut(
 
         if bridges and len(bridges) < len(items):
             bridge_ids = {id(b) for b in bridges}
-            non_bridges = [b for b in items if id(b) not in bridge_ids]
-            if len(_project_and_split_x(non_bridges, min_gutter=min_x_gutter)) > 1:
-                by_y = sorted(items, key=lambda b: (b["bbox"][1], b["bbox"][0]))
-                cur_band: List[Dict[str, Any]] = []
-                for blk in by_y:
-                    if id(blk) in bridge_ids:
-                        if cur_band:
-                            _recurse(cur_band, depth + 1)
-                            cur_band = []
-                        _recurse([blk], depth + 1)
-                    else:
-                        cur_band.append(blk)
-                if cur_band:
-                    _recurse(cur_band, depth + 1)
-                return
+            by_y = sorted(items, key=lambda b: (b["bbox"][1], b["bbox"][0]))
+            # Partition into alternating contiguous bridge vs. non-bridge bands
+            segments: List[tuple[bool, List[Dict[str, Any]]]] = []
+            for blk in by_y:
+                is_br = id(blk) in bridge_ids
+                if segments and segments[-1][0] == is_br:
+                    segments[-1][1].append(blk)
+                else:
+                    segments.append((is_br, [blk]))
+
+            has_true_multicol_band = any(
+                (not is_br)
+                and _has_vertical_overlap_across_groups(
+                    _project_and_split_x(seg, min_gutter=min_x_gutter)
+                )
+                for is_br, seg in segments
+            )
+            if has_true_multicol_band:
+                # Coalesce adjacent single-column segments so only true multi-column bands isolate
+                final_bands = _coalesce_single_column_bands(
+                    [seg for _, seg in segments],
+                    min_x_gutter=min_x_gutter,
+                )
+                if len(final_bands) > 1:
+                    for band in final_bands:
+                        _recurse(band, depth + 1)
+                    return
 
         # 4. Progressive Y-Cut fallback (e.g., asymmetric sidebar+Abstract band directly above
         #    symmetric 2-column body with no shared full-height X-gutter).
         for y_thresh in (0.018, 0.010, 0.004, 0.0005):
             y_groups = _project_and_split_y(items, min_gap=y_thresh, dividers=())
             if len(y_groups) > 1:
-                if any(len(_project_and_split_x(g, min_gutter=min_x_gutter)) > 1 for g in y_groups):
-                    for band in y_groups:
-                        _recurse(band, depth + 1)
-                    return
+                if any(
+                    _has_vertical_overlap_across_groups(
+                        _project_and_split_x(g, min_gutter=min_x_gutter)
+                    )
+                    for g in y_groups
+                ):
+                    final_bands = _coalesce_single_column_bands(
+                        y_groups,
+                        min_x_gutter=min_x_gutter,
+                    )
+                    if len(final_bands) > 1:
+                        for band in final_bands:
+                            _recurse(band, depth + 1)
+                        return
 
         # Leaf single column
         cid = f"c{col_counter[0]}"
@@ -896,14 +970,15 @@ def estimate_typical_line_gap(lines: List[Dict[str, Any]]) -> float:
 
 
 _HEADING_RE = re.compile(
-    r"^(?:Abstract|Highlights|Introduction|Conclusions?|Declarations?|Acknowledgments?|"
-    r"Data\s+availability(?:\s+statement)?|References|Figures?|Tables?)\b",
+    r"^(?:(?:Abstract|Highlights|Introduction|Conclusions?|Declarations?|Acknowledgments?|"
+    r"Data\s+availability(?:\s+statement)?|References)\b|(?:Figures?|Tables?)\s*$)",
     re.IGNORECASE,
 )
 _NUMBERED_HEADING_RE = re.compile(r"^\d+(?:\.\d+)*\.?\s+[A-Z]")
 _CAPTION_RE = re.compile(r"^(?:Table|Tab\.|Figure|Fig\.)\s+\d+\b", re.IGNORECASE)
-_LIST_ITEM_RE = re.compile(r"^(?:[•●▪■◦\-–*]|\d{1,3}\.)\s+")
+_LIST_ITEM_RE = re.compile(r"^(?:[•●▪■◦\-–*]|\d{1,3}\.|\([a-zA-Z0-9]{1,3}\))\s+")
 _SENTENCE_END_CHARS = (".", "?", "!", ":", ")", '"', "”", "’", "]")
+_SENTENCE_END_RE = re.compile(r'[.?!:)"”’\]]\s*(?:\d+(?:\s*[,–\-]\s*\d+)*)?$')
 
 
 def _column_side(blk: Dict[str, Any]) -> str:
@@ -981,7 +1056,9 @@ def should_merge_lines(
 
     c_text = curr["text"]
     p_last_text = prev["_last_text"]
-    ends_sentence = p_last_text.endswith(_SENTENCE_END_CHARS)
+    ends_sentence = p_last_text.endswith(_SENTENCE_END_CHARS) or bool(
+        _SENTENCE_END_RE.search(p_last_text)
+    )
 
     # Never merge into or out of explicit headings or captions
     if _HEADING_RE.match(c_text) and len(c_text) < 80:

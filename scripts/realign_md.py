@@ -216,6 +216,22 @@ def align_split_chinese(zh_text: str, sub_en_blocks: Sequence[Dict[str, Any]]) -
     return ["".join(sents[cuts[idx] : cuts[idx + 1]]).strip() for idx in range(k)]
 
 
+_CJK_PUNCT = r"\u4e00-\u9fff，。、；：！？（）「」『』《》【】"
+_INTER_CJK_SPACE_RE = re.compile(rf"(?<=[{_CJK_PUNCT}])\s+(?=[{_CJK_PUNCT}])")
+
+
+def _join_merged_zh(parts: Sequence[str]) -> str:
+    """Join N-to-1 merged Chinese fragments cleanly without awkward inter-CJK spaces or leaked split markers."""
+    cleaned = [
+        re.sub(r"\s*<<<SPLIT>>>\s*", " ", p).strip()
+        for p in parts
+        if p and p.strip()
+    ]
+    joined = " ".join(cleaned).strip()
+    joined = _INTER_CJK_SPACE_RE.sub("", joined)
+    return re.sub(r"[ \t]{2,}", " ", joined).strip()
+
+
 def realign_markdown(
     pdf_path: Path,
     old_md_path: Path,
@@ -224,6 +240,8 @@ def realign_markdown(
     detect_tables: bool = True,
     skip_figure_text: bool = False,
     retranslate_tables: bool = False,
+    retranslate_merged: bool = False,
+    min_merged_parts: int = 3,
     ollama_model: str = "",
     ollama_host: str = "",
 ) -> Dict[str, Any]:
@@ -260,6 +278,7 @@ def realign_markdown(
 
     translations: Dict[str, str] = {}
     tables_to_retranslate: List[Dict[str, Any]] = []
+    merged_to_retranslate: List[Dict[str, Any]] = []
     stats = {
         "old_blocks": len(old_blocks),
         "new_blocks": len(new_blocks),
@@ -268,6 +287,7 @@ def realign_markdown(
         "split_oversized_old": 0,
         "split_into_new": 0,
         "merged_old_into_one": 0,
+        "merged_retranslated": 0,
         "tables_preserved_structure": 0,
         "tables_retranslated": 0,
         "unmatched_fallback_en": 0,
@@ -330,9 +350,13 @@ def realign_markdown(
         for nb_id, obs in new_to_olds.items():
             if nb_id in translations:
                 continue
-            joined = " ".join(o["text"] for o in obs if o["text"]).strip()
+            raw_parts = [o["text"] for o in obs if o["text"]]
+            has_split_leak = any("<<<SPLIT>>>" in p for p in raw_parts)
+            joined = _join_merged_zh(raw_parts)
             translations[nb_id] = joined
             stats["merged_old_into_one"] += 1
+            if retranslate_merged and (len(obs) >= max(2, min_merged_parts) or has_split_leak):
+                merged_to_retranslate.append(new_lookup[nb_id])
 
         # 2. Handle 1-to-1 and 1-to-N splits
         for ob_id, children in old_to_new.items():
@@ -361,19 +385,35 @@ def realign_markdown(
                 else:
                     stats["unmatched_fallback_en"] += 1
 
-    # Optional: re-translate ONLY newly reconstructed tables via local Ollama (zero body re-translation)
-    if retranslate_tables and tables_to_retranslate:
+    # Optional: re-translate newly reconstructed tables and/or previously shattered merged paragraphs via local Ollama
+    need_ollama = (retranslate_tables and tables_to_retranslate) or (
+        retranslate_merged and merged_to_retranslate
+    )
+    if need_ollama:
         client = ollama_translate.OllamaClient(
             host=ollama_host or ollama_translate.DEFAULT_HOST,
             model=ollama_model or ollama_translate.DEFAULT_MODEL,
         )
         client.ensure_model_available()
         sys_prompt = ollama_translate._build_pass2_system_prompt(ollama_translate.TAIWAN_GLOSSARY_BASELINE)
-        for tbl_blk in tables_to_retranslate:
-            res = ollama_translate.translate_batch_pass2(client, sys_prompt, [tbl_blk])
-            if tbl_blk["id"] in res and "| --- |" in res[tbl_blk["id"]]:
-                translations[tbl_blk["id"]] = res[tbl_blk["id"]]
-                stats["tables_retranslated"] += 1
+
+        if retranslate_tables and tables_to_retranslate:
+            for tbl_blk in tables_to_retranslate:
+                res = ollama_translate.translate_batch_pass2(client, sys_prompt, [tbl_blk])
+                if tbl_blk["id"] in res and "| --- |" in res[tbl_blk["id"]]:
+                    translations[tbl_blk["id"]] = res[tbl_blk["id"]]
+                    stats["tables_retranslated"] += 1
+
+        if retranslate_merged and merged_to_retranslate:
+            batch_sz = 3
+            for i in range(0, len(merged_to_retranslate), batch_sz):
+                batch = merged_to_retranslate[i : i + batch_sz]
+                res = ollama_translate.translate_batch_pass2(client, sys_prompt, batch)
+                for blk in batch:
+                    tr = res.get(blk["id"], "").strip()
+                    if tr and not ollama_translate.is_llm_refusal(tr):
+                        translations[blk["id"]] = tr
+                        stats["merged_retranslated"] += 1
 
     final_md = ollama_translate.assemble_markdown(
         new_blocks,
@@ -402,8 +442,19 @@ def main() -> int:
         action="store_true",
         help="Re-translate ONLY newly reconstructed Markdown tables via local Ollama (preserves all existing body translations)",
     )
-    parser.add_argument("--model", default="", help="Ollama model name for --retranslate-tables")
-    parser.add_argument("--host", default="", help="Ollama host URL for --retranslate-tables")
+    parser.add_argument(
+        "--retranslate-merged",
+        action="store_true",
+        help="Re-translate N-to-1 merged paragraphs (previously shattered line-by-line) via local Ollama for fluent paragraph syntax",
+    )
+    parser.add_argument(
+        "--min-merged-parts",
+        type=int,
+        default=3,
+        help="Minimum number of old fragments merged into one block to trigger --retranslate-merged (default: 3)",
+    )
+    parser.add_argument("--model", default="", help="Ollama model name for --retranslate-* modes")
+    parser.add_argument("--host", default="", help="Ollama host URL for --retranslate-* modes")
     args = parser.parse_args()
 
     stats = realign_markdown(
@@ -413,6 +464,8 @@ def main() -> int:
         detect_tables=not args.no_tables,
         skip_figure_text=args.skip_figure_text,
         retranslate_tables=args.retranslate_tables,
+        retranslate_merged=args.retranslate_merged,
+        min_merged_parts=max(2, args.min_merged_parts),
         ollama_model=args.model,
         ollama_host=args.host,
     )
