@@ -733,6 +733,43 @@ def test_two_column_centered_header_with_coincident_gap_preserves_column_order(t
     assert idx_tl < idx_bl < idx_tr < idx_br, f"Columns interleaved!\n{joined}"
 
 
+def test_bottom_margin_body_line_preserved_while_footer_filtered(tmp_path: Path) -> None:
+    """
+    Regression test for compactly typeset journals (e.g. Elsevier) where the last
+    body line sits at ny0 ~ 0.942 (> default footer_margin 0.935).
+    Ensures contiguous body lines are preserved & merged, while true copyright/DOI
+    footers and isolated page numbers in the same band are still filtered.
+    """
+    pdf_path = tmp_path / "tight_bottom_margin.pdf"
+    doc = fitz.open()
+
+    # Page 1: body + genuine copyright & DOI footer in bottom margin
+    p1 = doc.new_page(width=612, height=792)
+    p1.insert_text((45, 120), "Main body paragraph on page one with standard eight-point font.", fontsize=8)
+    p1.insert_text((35, 742), "0009-2509/$ - see front matter © 2008 Elsevier Ltd. All rights reserved.", fontsize=6.4)
+    p1.insert_text((35, 752), "doi:10.1016/j.ces.2008.07.017", fontsize=6.4)
+
+    # Page 2: body extending down to ny0 ~ 0.942 (y = 746 on 792pt page) + isolated page number
+    p2 = doc.new_page(width=612, height=792)
+    p2.insert_text((45, 716), "In a fixed bed, three phases can be distinguished: gas, solid, and wall.", fontsize=8)
+    p2.insert_text((56, 736), "The development of a complete mathematical model capable to", fontsize=8)
+    p2.insert_text((45, 746), "describe the dynamic behaviour of multicomponent adsorption in a", fontsize=8)
+    p2.insert_text((295, 770), "5259", fontsize=8)
+
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    p1_text = "\n".join(b["text"] for b in blocks if b["page"] == 1)
+    p2_text = "\n".join(b["text"] for b in blocks if b["page"] == 2)
+
+    assert "Elsevier Ltd." not in p1_text
+    assert "doi:10.1016/j.ces.2008.07.017" not in p1_text
+    assert "The development of a complete mathematical model capable to describe the dynamic behaviour" in p2_text
+    assert "5259" not in p2_text
+
+
+
 
 
 

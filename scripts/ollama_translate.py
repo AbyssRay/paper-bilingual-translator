@@ -44,37 +44,20 @@ DEFAULT_BATCH_SIZE = 4
 DEFAULT_MAX_BATCH_CHARS = 2800
 DEFAULT_COOLDOWN_SEC = 0.5
 
-# Mandatory Taiwan academic & chemical-engineering terminology baseline
+# Mandatory Taiwan academic & chemical-engineering terminology baseline (compact for 4K ctx)
 TAIWAN_GLOSSARY_BASELINE = """\
-- naphtha → 輕油（禁止譯為「石腦油」）
-- breakthrough curve / breakthrough time → 貫穿曲線 / 貫穿時間（禁止譯為「穿透曲線」或「突破曲線」）
-- residence time → 停留時間（禁止譯為「駐留時間」）
-- purge → 吹驅（禁止譯為「吹掃」）
-- catalyst → 觸媒（禁止譯為「催化劑」）
-- process → 製程（禁止譯為「工藝」）
-- operating conditions → 操作條件（禁止譯為「工況」）
-- characterization → 特性分析（禁止譯為「表徵」）
-- support / carrier (catalysis) → 擔體（禁止譯為「載體」）
-- simulation → 模擬（禁止譯為「仿真」）
-- optimization → 最佳化（禁止譯為「優化」）
-- algorithm → 演算法（禁止譯為「算法」）
-- robustness → 強健性 / 穩健性（禁止譯為「魯棒性」）
-- laser → 雷射（禁止譯為「激光」）
-- information → 資訊（禁止譯為「信息」）
-- data → 資料（數值量測語境可用「數據」）
-- software / hardware → 軟體 / 硬體
-- interface → 介面
-- quality → 品質（物理質量除外）
-- default → 預設
-- module → 模組
-- vector / matrix → 向量 / 矩陣
-- network → 網路
+- 化工製程：catalyst→觸媒（非催化劑）；process→製程（非工藝）；operating conditions→操作條件（非工況）；characterization→特性分析（非表徵）；support/carrier→擔體（非載體）；naphtha→輕油（非石腦油）
+- 吸附傳輸：breakthrough curve/time→貫穿曲線/貫穿時間（非穿透/突破曲線）；residence time→停留時間（非駐留時間）；purge→吹驅（非吹掃）
+- 數值計算：simulation→模擬（非仿真）；optimization→最佳化（非優化）；algorithm→演算法（非算法）；robustness→強健性/穩健性（非魯棒性）；vector/matrix→向量/矩陣
+- 資訊通用：laser→雷射；information→資訊；data→資料（量測值可用數據）；software/hardware→軟體/硬體；interface→介面；quality→品質（物理質量除外）；default→預設；module→模組；network→網路
 """
 
 # Deterministic Pass-3 Mainland -> Taiwan technical term replacements
 TAIWAN_TERM_REPLACEMENTS: List[Tuple[str, str]] = [
     ("催化劑", "觸媒"),
     ("催化剂", "觸媒"),
+    ("工藝", "製程"),
+    ("工艺", "製程"),
     ("石腦油", "輕油"),
     ("石脑油", "輕油"),
     ("穿透曲線", "貫穿曲線"),
@@ -432,21 +415,13 @@ def extract_glossary_pass1(
 
 def _build_pass2_system_prompt(glossary: str) -> str:
     return (
-        "你是專精於化學工程、材料科學與能源領域的台灣學術論文精譯專家。\n"
-        "請嚴格遵守以下翻譯規範：\n"
-        "1. 使用流暢、精準的台灣學術繁體中文，消除直譯與機翻感，絕不使用簡體字或中國大陸用語。\n"
-        "2. 強制遵守台灣用語規範：\n"
-        f"{TAIWAN_GLOSSARY_BASELINE}\n"
-        "3. 本文專屬術語與語境對照表（全文務必一致）：\n"
-        f"{glossary}\n"
-        "4. 首次出現的關鍵專有名詞請標註原文，格式如「布朗斯特酸位點（Brønsted acid sites, BAS）」；後續統一使用繁體中文或縮寫。\n"
-        "5. 標題使用 Markdown 語法（主標題 `#`，大節 `##`，小節 `###`）；圖表標題使用 `**圖 1：**` / `**表 1：**`；若原文為 Markdown 表格請保留表格結構並翻譯表頭與文字。\n"
-        "6. LaTeX 與化學式規範：\n"
-        "   - 只有真正含上下標、希臘字母或運算符號的化學式與數學式才用 `$...$` 包裹，例如 `$\\text{CO}_2$`、`$90^\\circ\\text{C}$`、`$36.7\\%$`、`$^{13}\\text{C}$ NMR`。\n"
-        "   - 一般英文縮寫、代號或純數字百分比（如 `HOOCMIMCl`、`MEA`、`FT-IR`、`36.7%`）直接用純文字即可，不要硬包成 `$\\text{...}$`。\n"
-        "   - 【KaTeX 嚴格禁令】：絕對不可在 `\\,`、`\\;`、`\\:`、`\\!` 後直接接 `^` 或 `_`（禁止 `150\\,^\\circ\\text{C}`，必須寫成 `$150^\\circ\\text{C}$` 或 `$150\\,{}^\\circ\\text{C}$`），且數學式內的 `%` 必須寫成 `\\%`。\n"
-        "7. 完整保留所有文獻引用編號與格式（如 `[1–3]`、`[12, 13]`），不可更改任何數值、單位或作者姓名。\n"
-        "8. 期刊頁眉、作者姓名、DOI 與機構名稱維持精簡準確（作者姓名保留英文）。\n"
+        "你是專精化工、材料與能源的台灣學術論文精譯專家，請以流暢道地的台灣繁體中文翻譯，嚴禁簡體字、大陸用語與直譯機翻感：\n"
+        f"{TAIWAN_GLOSSARY_BASELINE}"
+        f"本文術語對照（全文一致）：\n{glossary}\n"
+        "格式規範：\n"
+        "1. 首見關鍵術語標註原文，如「布朗斯特酸位點（Brønsted acid sites, BAS）」，後續統一譯名或縮寫；作者姓名保留英文。\n"
+        "2. 標題用 `#`/`##`/`###`，圖表題用 `**圖 1：**`/`**表 1：**`；引用編號、數值與單位完整保留。\n"
+        "3. LaTeX 規範：僅含上下標、希臘字母或運算式的化學/數學式用 `$...$`（如 `$\\text{CO}_2$`、`$90^\\circ\\text{C}$`），純英文縮寫或百分比（如 `MEA`、`36.7%`）用純文字。嚴禁 `\\,^` 或 `\\,_`（須寫 `$150^\\circ\\text{C}$` 或 `$150\\,{}^\\circ\\text{C}$`），數學式內 `%` 須寫 `\\%`。\n"
     )
 
 

@@ -468,13 +468,76 @@ def extract_page_tables(
 _COPYRIGHT_FOOTER_RE = re.compile(
     r"(?:"
     r"^\d{4}-\d{3}[\dX]\s*/\s*©"
+    r"|^\d{4}-\d{3}[\dX]/\$"
     r"|open\s+access\s+article\s+under\s+the\s+CC\b"
     r"|creativecommons\.org/licenses/"
     r"|(?:©|\(c\))\s*(?:19|20)\d{2}\s+(?:The\s+Author|Elsevier|Springer|Wiley|Taylor|ACS|RSC|IEEE|MDPI)"
     r"|Published\s+by\s+(?:Elsevier|Springer|Wiley|Taylor|MDPI|Nature|American\s+Chemical\s+Society)"
+    r"|^doi:\s*10\.\d{4,9}/\S+$"
+    r"|^https?://\S+$"
+    r"|^ISSN\b"
+    r"|Downloaded\s+from\s+https?://"
+    r"|Available\s+online\s+at\s+"
     r")",
     re.IGNORECASE,
 )
+
+
+def _estimate_page_body_font_size(lines: Sequence[Dict[str, Any]]) -> float:
+    """Estimate the dominant (char-weighted modal) body font size on a page."""
+    counts: Dict[float, int] = {}
+    for ln in lines:
+        ny0 = ln["bbox"][1]
+        if 0.10 <= ny0 <= 0.88:
+            sz = round(float(ln.get("font_size", 0.0)), 1)
+            if sz > 0:
+                counts[sz] = counts.get(sz, 0) + len(ln.get("text", ""))
+    if not counts:
+        return 0.0
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def _is_attached_body_line(
+    ln: Dict[str, Any],
+    all_lines: Sequence[Dict[str, Any]],
+    body_font_size: float,
+    edge: str,
+) -> bool:
+    """
+    Return True if a line sitting inside the top/bottom margin band is actually
+    a contiguous body-text line (same font size as main body, normal intra-paragraph
+    vertical spacing <= 0.012, and horizontally overlapping the adjacent body line)
+    so compactly typeset journals (e.g. Elsevier/ACS/Wiley) never lose their last line.
+    """
+    if body_font_size <= 0:
+        return False
+    if abs(float(ln.get("font_size", 0.0)) - body_font_size) > 0.6:
+        return False
+    x0, y0, x1, y1 = ln["bbox"]
+    if edge == "bottom" and y0 > 0.975:
+        return False
+    if edge == "top" and y1 < 0.025:
+        return False
+
+    for other in all_lines:
+        if other is ln:
+            continue
+        if abs(float(other.get("font_size", 0.0)) - body_font_size) > 0.6:
+            continue
+        ox0, oy0, ox1, oy1 = other["bbox"]
+        # Must overlap horizontally in the same column
+        h_ov = min(x1, ox1) - max(x0, ox0)
+        if h_ov <= 0.05:
+            continue
+        if edge == "bottom":
+            gap = y0 - oy1
+            if -0.004 <= gap <= 0.012 and oy0 < y0:
+                return True
+        elif edge == "top":
+            gap = oy0 - y1
+            if -0.004 <= gap <= 0.012 and oy1 > y1:
+                return True
+    return False
 
 
 def is_header_or_footer(
@@ -483,6 +546,8 @@ def is_header_or_footer(
     ny1: float,
     header_margin: float,
     footer_margin: float,
+    *,
+    is_attached_body: bool = False,
 ) -> bool:
     """Heuristically filter running headers, footers, copyright boilerplate, and page numbers."""
     # Pure page number near top or bottom
@@ -490,9 +555,12 @@ def is_header_or_footer(
         r"[-–—\s]*(?:page\s*)?\d{1,4}[-–—\s]*", text, flags=re.IGNORECASE
     ):
         return True
-    # Publisher copyright / CC license boilerplate near bottom of page
+    # Publisher copyright / CC license / DOI / ISSN boilerplate near bottom of page
     if ny0 >= 0.85 and len(text) < 260 and _COPYRIGHT_FOOTER_RE.search(text):
         return True
+    # Never drop a contiguous body-text line that merely sits inside a tight margin
+    if is_attached_body:
+        return False
     # Short running header at top margin
     if ny1 <= header_margin and len(text) < 140:
         return True
@@ -812,7 +880,6 @@ def sort_blocks_xy_cut(
             leaf = sorted(items, key=lambda b: (round(b["bbox"][1], 4), b["bbox"][0]))
             for blk in leaf:
                 blk["_col_id"] = cid
-                blk["_side"] = cid
             ordered.extend(leaf)
             return
 
@@ -909,16 +976,10 @@ def sort_blocks_xy_cut(
         leaf = sorted(items, key=lambda b: (round(b["bbox"][1], 4), b["bbox"][0]))
         for blk in leaf:
             blk["_col_id"] = cid
-            blk["_side"] = cid
         ordered.extend(leaf)
 
     _recurse(blocks, 0)
     return ordered
-
-
-def sort_two_column_blocks(blocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Backwards-compatible entry point delegating to universal Recursive XY-Cut."""
-    return sort_blocks_xy_cut(blocks)
 
 
 def get_line_style(line: Dict[str, Any]) -> Dict[str, Any]:
@@ -999,8 +1060,6 @@ _SENTENCE_END_RE = re.compile(r'[.?!:)"”’\]]\s*(?:\d+(?:\s*[,–\-]\s*\d+)*)
 def _column_side(blk: Dict[str, Any]) -> str:
     if "_col_id" in blk:
         return blk["_col_id"]
-    if "_side" in blk:
-        return blk["_side"]
     nx0, _, nx1, _ = blk["bbox"]
     if blk.get("force_full_width") or is_full_width(nx0, nx1):
         return "full"
@@ -1053,7 +1112,7 @@ def should_merge_lines(
     if prev.get("is_figure_text") or curr.get("is_figure_text"):
         return False
 
-    if prev["_side"] != curr["_side"]:
+    if prev["_col_id"] != curr["_col_id"]:
         return False
 
     c_bbox = curr["bbox"]
@@ -1146,7 +1205,7 @@ def merge_ordered_lines(
 
         if merged and should_merge_lines(
             merged[-1],
-            {**item, "_side": item_side},
+            {**item, "_col_id": item_side},
             gap_threshold,
             col_stats=cstats,
             max_block_chars=max_block_chars,
@@ -1172,7 +1231,7 @@ def merge_ordered_lines(
                     "bbox": list(item["bbox"]),
                     "text": item["text"],
                     "force_full_width": item.get("force_full_width", False),
-                    "_side": item_side,
+                    "_col_id": item_side,
                     "_first_nx0": item["bbox"][0],
                     "_min_nx0": item["bbox"][0],
                     "_last_nx1": item["bbox"][2],
@@ -1466,6 +1525,7 @@ def extract_pdf_blocks(
 
             # Reassemble horizontally fragmented lines (e.g. wide-spaced justified footers) BEFORE filtering
             coalesced_lines = coalesce_same_line_fragments(raw_lines)
+            body_font_size = _estimate_page_body_font_size(coalesced_lines)
             page_lines: List[Dict[str, Any]] = []
             fig_buckets: Dict[int, List[Dict[str, Any]]] = {}
 
@@ -1473,7 +1533,14 @@ def extract_pdf_blocks(
                 if len(ln["text"]) < min_chars:
                     continue
                 ny0, ny1 = ln["bbox"][1], ln["bbox"][3]
-                if is_header_or_footer(ln["text"], ny0, ny1, header_margin, footer_margin):
+                attached_body = False
+                if ny0 >= footer_margin:
+                    attached_body = _is_attached_body_line(ln, coalesced_lines, body_font_size, "bottom")
+                elif ny1 <= header_margin:
+                    attached_body = _is_attached_body_line(ln, coalesced_lines, body_font_size, "top")
+                if is_header_or_footer(
+                    ln["text"], ny0, ny1, header_margin, footer_margin, is_attached_body=attached_body
+                ):
                     continue
 
                 # Detect text lying inside an embedded figure image (never touch captions)
@@ -1537,7 +1604,7 @@ def extract_pdf_blocks(
                     "page": page_num,
                     "bbox": blk["bbox"],
                     "text": blk["text"],
-                    "_col_id": blk.get("_side", ""),
+                    "_col_id": blk.get("_col_id", ""),
                 }
                 if blk.get("is_table"):
                     entry["is_table"] = True
