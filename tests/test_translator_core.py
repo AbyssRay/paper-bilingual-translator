@@ -683,6 +683,57 @@ def test_single_column_book_page_no_line_shattering(tmp_path: Path) -> None:
     assert body_blocks[3]["text"].startswith("(b) Countercurrent purge")
 
 
+def test_two_column_centered_header_with_coincident_gap_preserves_column_order(tmp_path: Path) -> None:
+    """
+    Regression test for two-column papers with a centered running header (<58% page width)
+    above a two-column body where both columns happen to share a coincident vertical gap
+    (~0.02 page height) between upper and lower sections.
+    Ensures the entire left column precedes the entire right column (never top-L, top-R, bot-L, bot-R).
+    """
+    pdf_path = tmp_path / "centered_header_two_col.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+
+    # Centered running header (~36% width, below default header_margin 0.062)
+    page.insert_text((205, 56), "A.M. Ribeiro et al. / Chem. Eng. Sci. 63 (2008)", fontsize=8)
+
+    # Top-Left and Top-Right (short 2-line paragraphs ending around y ~ 105)
+    page.insert_textbox(
+        fitz.Rect(44, 80, 300, 115),
+        "Top-left introduction paragraph discussing layered bed PSA objectives and scope.",
+        fontsize=9,
+    )
+    page.insert_textbox(
+        fitz.Rect(320, 80, 578, 115),
+        "Top-right assumptions list ending with item 9 Ergun equation valid locally.",
+        fontsize=9,
+    )
+
+    # Coincident ~20pt (~0.025 page height) vertical gap in BOTH columns, then Bottom-Left and Bottom-Right
+    page.insert_textbox(
+        fitz.Rect(44, 132, 300, 220),
+        "2. Mathematical model\nBottom-left mathematical model description continues here.",
+        fontsize=9,
+    )
+    page.insert_textbox(
+        fitz.Rect(320, 132, 578, 220),
+        "Bottom-right balance equations and boundary conditions summary.",
+        fontsize=9,
+    )
+
+    doc.save(pdf_path)
+    doc.close()
+
+    blocks = extract_blocks.extract_pdf_blocks(pdf_path)
+    joined = "\n---\n".join(b["text"] for b in blocks)
+    idx_tl = joined.index("Top-left introduction")
+    idx_bl = joined.index("2. Mathematical model")
+    idx_tr = joined.index("Top-right assumptions")
+    idx_br = joined.index("Bottom-right balance")
+    assert idx_tl < idx_bl < idx_tr < idx_br, f"Columns interleaved!\n{joined}"
+
+
+
 
 
 

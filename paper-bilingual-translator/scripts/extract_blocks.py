@@ -741,29 +741,44 @@ def _has_vertical_overlap_across_groups(x_groups: List[List[Dict[str, Any]]]) ->
     return False
 
 
-def _coalesce_single_column_bands(
+def _coalesce_compatible_y_bands(
     y_groups: List[List[Dict[str, Any]]],
     min_x_gutter: float,
 ) -> List[List[Dict[str, Any]]]:
     """
-    Merge consecutive single-column Y-bands back together so isolating one
-    multi-column band never shatters adjacent single-column paragraphs into
-    separate `_col_id`s.
+    Re-merge adjacent Y-bands that should NOT be horizontally sliced apart:
+      1. Consecutive single-column bands (so isolating one multi-column band
+         never shatters adjacent single-column paragraphs into separate `_col_id`s).
+      2. Consecutive multi-column bands that share a compatible vertical X-gutter
+         (so a coincident section/paragraph gap in both columns never slices a
+         two-column page horizontally into top-half vs. bottom-half reading order).
     """
     coalesced: List[List[Dict[str, Any]]] = []
-    pending_single: List[Dict[str, Any]] = []
     for g in y_groups:
-        x_grps = _project_and_split_x(g, min_gutter=min_x_gutter)
-        is_multi = _has_vertical_overlap_across_groups(x_grps)
-        if is_multi:
-            if pending_single:
-                coalesced.append(pending_single)
-                pending_single = []
-            coalesced.append(g)
+        g_is_multi = _has_vertical_overlap_across_groups(
+            _project_and_split_x(g, min_gutter=min_x_gutter)
+        )
+        if not coalesced:
+            coalesced.append(list(g))
+            continue
+
+        prev = coalesced[-1]
+        prev_is_multi = _has_vertical_overlap_across_groups(
+            _project_and_split_x(prev, min_gutter=min_x_gutter)
+        )
+        if not prev_is_multi and not g_is_multi:
+            prev.extend(g)
+        elif prev_is_multi and g_is_multi:
+            # Merge back if the combined union still splits cleanly across a shared X-gutter
+            combined = prev + g
+            if _has_vertical_overlap_across_groups(
+                _project_and_split_x(combined, min_gutter=min_x_gutter)
+            ):
+                prev.extend(g)
+            else:
+                coalesced.append(list(g))
         else:
-            pending_single.extend(g)
-    if pending_single:
-        coalesced.append(pending_single)
+            coalesced.append(list(g))
     return coalesced
 
 
@@ -815,20 +830,21 @@ def sort_blocks_xy_cut(
                 _recurse(col, depth + 1)
             return
 
-        # 3. Isolate full-width bridging elements (e.g., wide Fig./Table caption or title spanning
-        #    above/below a multi-column region where one column has an embedded figure image).
+        # 3. Isolate full-width or centered center-crossing bridging elements (e.g., running
+        #    header, title, or wide Fig./Table caption spanning above/below a multi-column region).
         #    Only trigger when at least one contiguous non-bridge band actually contains true
-        #    side-by-side columns, and keep consecutive bridge lines grouped together so single-
-        #    column paragraphs above/below bridges are never shattered line-by-line.
+        #    side-by-side columns, and keep consecutive compatible bands grouped together.
         reg_x0 = min(b["bbox"][0] for b in items)
         reg_x1 = max(b["bbox"][2] for b in items)
         reg_w = max(0.05, reg_x1 - reg_x0)
+        reg_mid = (reg_x0 + reg_x1) / 2.0
         bridges: List[Dict[str, Any]] = []
         for b in items:
-            bw = b["bbox"][2] - b["bbox"][0]
-            if not (b.get("force_full_width") or bw >= 0.58 * reg_w):
-                continue
             bx0, by0, bx1, by1 = b["bbox"]
+            bw = bx1 - bx0
+            crosses_mid = bx0 < (reg_mid - 0.02) and bx1 > (reg_mid + 0.02)
+            if not (b.get("force_full_width") or bw >= 0.58 * reg_w or crosses_mid):
+                continue
             has_side_neighbor = any(
                 other is not b
                 and (min(by1, other["bbox"][3]) - max(by0, other["bbox"][1])) > 0.002
@@ -858,8 +874,7 @@ def sort_blocks_xy_cut(
                 for is_br, seg in segments
             )
             if has_true_multicol_band:
-                # Coalesce adjacent single-column segments so only true multi-column bands isolate
-                final_bands = _coalesce_single_column_bands(
+                final_bands = _coalesce_compatible_y_bands(
                     [seg for _, seg in segments],
                     min_x_gutter=min_x_gutter,
                 )
@@ -879,7 +894,7 @@ def sort_blocks_xy_cut(
                     )
                     for g in y_groups
                 ):
-                    final_bands = _coalesce_single_column_bands(
+                    final_bands = _coalesce_compatible_y_bands(
                         y_groups,
                         min_x_gutter=min_x_gutter,
                     )
